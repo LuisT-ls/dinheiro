@@ -382,14 +382,70 @@ export interface ProposedAction {
     | 'set_budget'
     | 'create_investment'
     | 'create_sinking_fund'
-    | 'update_profile';
+    | 'update_profile'
+    | 'pay_debt'
+    | 'settle_plan'
+    | 'contribute_goal'
+    | 'save_memory';
   label: string;
   payload: Record<string, unknown>;
+}
+
+export interface AiStatus {
+  mode: 'gemini' | 'local';
+  model: string;
+  configured: boolean;
+  sdk_available: boolean;
+  has_api_key: boolean;
+}
+
+export interface ProactiveAlert {
+  id: string;
+  severity: 'high' | 'medium' | 'info';
+  kind: 'due_soon' | 'overdue' | 'budget_pace' | 'bill_increase' | 'idle_cash' | 'invoice_due';
+  title: string;
+  detail: string;
+  cta_label: string;
+  target: string;
+  subtab?: string;
+}
+
+export interface AssistantBriefing {
+  period_label: string;
+  headline: string;
+  spent_this_month: number;
+  spent_prev_month: number;
+  delta_pct: number | null;
+  top_increase: { category: string; delta: number; current: number; previous: number } | null;
+  top_saving: { category: string; delta: number; current: number; previous: number } | null;
+  upcoming_5d_count: number;
+  upcoming_5d_total: number;
+  upcoming_5d_items: { description: string; day: string; amount: number }[];
+  amortization_opportunity: number;
+  highlights: string[];
+}
+
+export interface AssistantNote {
+  id: string;
+  text: string;
+  category: 'meta' | 'lembrete' | 'preferencia' | 'evento';
+  created_at: string;
+}
+
+export interface PersistedChatMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  text: string;
+  source?: 'gemini' | 'local';
+  actions?: ProposedAction[];
+  applied?: boolean;
+  created_at?: string;
 }
 
 export interface MasterPlan {
   today: string;
   month: string;
+  ai_status: AiStatus;
   profile: AssistantProfile;
   health: {
     score: number;
@@ -439,6 +495,9 @@ export interface MasterPlan {
   };
   salary_allocation: { label: string; amount: number; kind: string }[];
   checklist: { priority: 'high' | 'medium' | 'low'; title: string; detail: string; target: string }[];
+  alerts: ProactiveAlert[];
+  briefing: AssistantBriefing;
+  memories: AssistantNote[];
 }
 
 export interface SinkingFund {
@@ -535,17 +594,25 @@ export const parseReceiptOcr = (payload: { mime_type: string; data_base64: strin
     body: JSON.stringify(payload),
   });
 export const getMasterPlan = () => request<MasterPlan>('/finance/ai/plan');
+export const getAiAlerts = () =>
+  request<{ alerts: ProactiveAlert[]; briefing: AssistantBriefing; ai_status: AiStatus }>('/finance/ai/alerts');
+export const getAssistantMessages = () => request<{ messages: PersistedChatMessage[] }>('/finance/ai/messages');
+export const clearAssistantMessages = () => request<{ cleared: boolean }>('/finance/ai/messages', { method: 'DELETE' });
+export const createAssistantNote = (text: string, category: AssistantNote['category'] = 'lembrete') =>
+  request<AssistantNote>('/finance/ai/notes', { method: 'POST', body: JSON.stringify({ text, category }) });
+export const deleteAssistantNote = (id: string) =>
+  request<{ id: string }>('/finance/ai/notes/' + encodeURIComponent(id), { method: 'DELETE' });
 export const saveAssistantProfile = (profile: AssistantProfile) =>
   request<AssistantProfile>('/finance/ai/profile', { method: 'PUT', body: JSON.stringify(profile) });
 export const sendAssistantMessage = (message: string, history: { role: 'user' | 'assistant'; text: string }[] = []) =>
-  request<{ reply: string; actions: ProposedAction[]; source: 'gemini' | 'local' }>('/finance/ai/assistant', {
+  request<{ message_id: string; reply: string; actions: ProposedAction[]; source: 'gemini' | 'local' }>('/finance/ai/assistant', {
     method: 'POST',
     body: JSON.stringify({ message, history }),
   });
-export const applyAssistantActions = (actions: ProposedAction[]) =>
+export const applyAssistantActions = (actions: ProposedAction[], message_id?: string) =>
   request<{ applied: number; results: unknown[] }>('/finance/ai/apply-actions', {
     method: 'POST',
-    body: JSON.stringify({ actions }),
+    body: JSON.stringify({ actions, ...(message_id ? { message_id } : {}) }),
   });
 export const addAccount = (account: Omit<BankAccount, 'id'>) =>
   request<BankAccount>('/finance/accounts', { method: 'POST', body: JSON.stringify(account) });

@@ -22,7 +22,7 @@ router = APIRouter(prefix="/finance", dependencies=[Depends(require_authenticate
 COLLECTIONS = (
     "accounts", "entries", "plans", "budgets", "cards", "purchases",
     "invoices", "goals", "rules", "investments", "debts", "sinking_funds",
-    "assistant_profile",
+    "assistant_profile", "assistant_messages", "assistant_notes",
 )
 AccountType = Literal["checking", "wallet", "savings", "investment", "benefits"]
 EntryScope = Literal["pessoal", "profissional"]

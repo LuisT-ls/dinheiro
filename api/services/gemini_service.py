@@ -23,8 +23,19 @@ from ..schemas import AIInterpretation, SuggestedService
 
 
 logger = logging.getLogger(__name__)
-GEMINI_MODEL = "gemini-2.5-flash"
+GEMINI_MODEL = (os.getenv("GEMINI_MODEL") or "gemini-2.5-flash").strip() or "gemini-2.5-flash"
 _gemini_api_key = os.getenv("GEMINI_API_KEY")
+
+
+def get_ai_status() -> dict:
+    """Expose active AI engine status without ever leaking credentials."""
+    return {
+        "mode": "gemini" if client is not None else "local",
+        "model": GEMINI_MODEL,
+        "configured": bool(client is not None),
+        "sdk_available": genai is not None,
+        "has_api_key": bool(_gemini_api_key),
+    }
 
 
 def _create_client():
@@ -374,7 +385,7 @@ def _fallback_parse_finance_entry(
     if re.search(r"\b(profissional|trabalho|empresa|pj|freela|cliente|orcamento|servico)\b", norm):
         scope = "profissional"
 
-    if re.search(r"\b(recebi|recebimento|entrada|salario|freela|venda|reembolso|dividendo|rendimento)\b", norm):
+    if re.search(r"\b(recebi|recebimento|entrada|salario|freela|venda|vendi|reembolso|dividendo|rendimento|caiu|entrou|depositaram|faturei)\b", norm):
         kind = "entrada"
     elif re.search(r"\b(fixo|mensal|assinatura|aluguel|condominio|internet|plano)\b", norm):
         kind = "fixo"

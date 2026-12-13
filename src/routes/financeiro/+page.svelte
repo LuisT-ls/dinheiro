@@ -18,6 +18,7 @@
     editAccount,
     exportFinanceBackup,
     financeAction,
+    getAiAlerts,
     getFxRates,
     getLedger,
     getQuotes,
@@ -25,6 +26,7 @@
     parseSmartEntry,
     removeAccountData,
     type AccountType,
+    type AssistantBriefing,
     type BankAccount,
     type CardInvoice,
     type CardPurchase,
@@ -39,6 +41,7 @@
     type Investment,
     type LedgerEntry,
     type PlanSeries,
+    type ProactiveAlert,
     type QuoteResponse,
     type SinkingFund,
     type SmartEntrySuggestion,
@@ -77,6 +80,28 @@
   let investments: Investment[] = [], debts: DebtItem[] = [], sinkingFunds: SinkingFund[] = [];
   let fx: FxRatesResponse | null = null;
   let quotes: QuoteResponse[] = [];
+  let proactiveAlerts: ProactiveAlert[] = [];
+  let aiBriefing: AssistantBriefing | null = null;
+  let dismissedAlertIds = new Set<string>();
+  let showAllAlerts = false;
+
+  $: visibleProactiveAlerts = proactiveAlerts.filter((a) => !dismissedAlertIds.has(a.id));
+
+  function dismissAlert(id: string) {
+    const next = new Set(dismissedAlertIds);
+    next.add(id);
+    dismissedAlertIds = next;
+  }
+
+  function handleAlertAction(alert: ProactiveAlert) {
+    if (alert.target === 'Patrimônio' && alert.subtab) {
+      wealthTab = alert.subtab as typeof wealthTab;
+    } else if (alert.target === 'Planejamento' && alert.subtab) {
+      planningTab = alert.subtab as typeof planningTab;
+    }
+    const targetSection = sections.find((s) => s === alert.target) || '✨ Assistente IA';
+    void navigate(targetSection);
+  }
 
   let ready = false, busy = false, error = '', feedback = '', storage: string | undefined;
   let lastLoadedAt = 0;
@@ -378,10 +403,21 @@
       sinkingFunds = data.sinking_funds || [];
       ready = true;
       lastLoadedAt = Date.now();
+      void loadAiAlertsQuietly();
     } catch (reason) {
       error = reason instanceof Error ? reason.message : 'Falha ao carregar o financeiro.';
     } finally {
       busy = false;
+    }
+  }
+
+  async function loadAiAlertsQuietly() {
+    try {
+      const res = await getAiAlerts();
+      proactiveAlerts = res.alerts || [];
+      aiBriefing = res.briefing || null;
+    } catch {
+      // ignore quietly so Overview always loads cleanly
     }
   }
 
@@ -961,6 +997,54 @@
               <small>Total em propostas comerciais ainda não vinculadas ao seu fluxo: {money(pendingQuotes.reduce((s, q) => s + Math.round(q.valor_total * 100), 0), $hideValues)}.</small>
             </div>
             <a href="/historico?status=aprovado" class="bridge-link">Abrir orçamentos →</a>
+          </section>
+        {/if}
+
+        {#if visibleProactiveAlerts.length > 0}
+          <section class="proactive-center" aria-label="Alertas inteligentes da Assistente IA">
+            <div class="proactive-head">
+              <div>
+                <p class="over">✨ RADAR PROATIVO DA ASSISTENTE IA</p>
+                <h3>
+                  {visibleProactiveAlerts.length === 1
+                    ? '1 alerta inteligente precisa da sua atenção'
+                    : `${visibleProactiveAlerts.length} alertas inteligentes no seu financeiro`}
+                </h3>
+                {#if aiBriefing}
+                  <small>{aiBriefing.period_label} · {aiBriefing.headline}</small>
+                {/if}
+              </div>
+              <div class="proactive-head-actions">
+                {#if visibleProactiveAlerts.length > 3}
+                  <button type="button" class="mini" on:click={() => (showAllAlerts = !showAllAlerts)}>
+                    {showAllAlerts ? 'Mostrar menos' : `Ver todos (${visibleProactiveAlerts.length})`}
+                  </button>
+                {/if}
+                <button type="button" class="mini primary" on:click={() => void navigate('✨ Assistente IA')}>Abrir Assistente →</button>
+              </div>
+            </div>
+            <div class="proactive-list">
+              {#each (showAllAlerts ? visibleProactiveAlerts : visibleProactiveAlerts.slice(0, 3)) as alert (alert.id)}
+                <div class={`proactive-item sev-${alert.severity}`}>
+                  <span class="proactive-icon" aria-hidden="true">
+                    {alert.kind === 'overdue' ? '🚨'
+                      : alert.kind === 'due_soon' ? '⏰'
+                      : alert.kind === 'invoice_due' ? '💳'
+                      : alert.kind === 'budget_pace' ? '📊'
+                      : alert.kind === 'bill_increase' ? '📈'
+                      : '💡'}
+                  </span>
+                  <div class="proactive-body">
+                    <strong>{alert.title}</strong>
+                    <small>{alert.detail}</small>
+                  </div>
+                  <div class="proactive-actions">
+                    <button type="button" class="mini" on:click={() => handleAlertAction(alert)}>{alert.cta_label}</button>
+                    <button type="button" class="alert-dismiss" aria-label="Dispensar alerta" title="Dispensar" on:click={() => dismissAlert(alert.id)}>&times;</button>
+                  </div>
+                </div>
+              {/each}
+            </div>
           </section>
         {/if}
 
@@ -1758,6 +1842,22 @@
 
   .bridge-banner { background: var(--soft); border: 1px solid var(--line); border-left: 4px solid #4940bb; border-radius: 14px; padding: 1rem 1.2rem; margin-bottom: 1rem; display: flex; align-items: center; justify-content: space-between; gap: 1rem; flex-wrap: wrap; }
   .bridge-link { font-size: .85rem; font-weight: 700; color: #4940bb; text-decoration: none; }
+  .proactive-center { background: var(--card, #fff); border: 1px solid var(--line, #dce1ec); border-left: 4px solid #4940bb; border-radius: 16px; padding: 1rem 1.15rem; margin-bottom: 1rem; display: grid; gap: .75rem; }
+  .proactive-head { display: flex; align-items: flex-start; justify-content: space-between; gap: .75rem; flex-wrap: wrap; }
+  .proactive-head h3 { font-size: 1rem; font-weight: 750; }
+  .proactive-head-actions { display: flex; align-items: center; gap: .45rem; flex-wrap: wrap; }
+  .proactive-list { display: grid; gap: .5rem; }
+  .proactive-item { display: flex; align-items: center; gap: .7rem; padding: .65rem .8rem; border-radius: 11px; background: var(--soft, #f6f7fb); border: 1px solid var(--line, #dce1ec); border-left-width: 3px; flex-wrap: wrap; }
+  .proactive-item.sev-high { border-left-color: #ef4444; background: var(--finance-expense-soft, #fef2f2); }
+  .proactive-item.sev-medium { border-left-color: #f59e0b; background: var(--finance-warn-soft, #fef3c7); }
+  .proactive-item.sev-info { border-left-color: #4940bb; }
+  .proactive-icon { font-size: 1.05rem; flex-shrink: 0; }
+  .proactive-body { flex: 1; min-width: 180px; }
+  .proactive-body strong { display: block; font-size: .84rem; line-height: 1.3; }
+  .proactive-actions { display: flex; align-items: center; gap: .35rem; flex-shrink: 0; }
+  .alert-dismiss { border: 0; background: transparent; color: var(--muted); padding: .2rem .45rem; font-size: 1.15rem; line-height: 1; border-radius: 99px; }
+  .alert-dismiss:hover { background: var(--card); color: inherit; }
+  .mini { padding: .35rem .65rem; font-size: .78rem; }
 
   .budget-alerts { display: flex; gap: .6rem; flex-wrap: wrap; margin-bottom: 1rem; }
   .budget-pill { display: flex; align-items: center; gap: .75rem; background: var(--finance-warn-soft); color: var(--finance-warn); border-color: var(--finance-warn); font-size: .8rem; }

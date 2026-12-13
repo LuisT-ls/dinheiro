@@ -1,13 +1,14 @@
-"""Autonomous AI Financial Assistant: Master Plan, Loan Payoff Strategy, and 1-Click Action Executor."""
+"""Autonomous AI Financial Assistant: Master Plan, Proactive Alerts, Briefing, Cloud Memory, and 1-Click Action Executor."""
 
 from __future__ import annotations
 
+import calendar
 import hashlib
 import json
 import logging
 import math
 import re
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from secrets import token_hex
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
@@ -26,7 +27,6 @@ from .finance import (
     installments as build_plan_installments,
     ledger,
     local_enabled,
-    require_account,
 )
 from .finance_store import atomic
 from .wealth import Debt, Investment, SinkingFund
@@ -38,6 +38,7 @@ router = APIRouter(prefix="/finance/ai", dependencies=[Depends(require_authentic
 PrimaryFocus = Literal["quitar_dividas", "reserva", "investir", "equilibrado"]
 RiskProfile = Literal["conservador", "moderado", "arrojado"]
 PayoffStrategy = Literal["avalanche", "snowball"]
+NoteCategory = Literal["meta", "lembrete", "preferencia", "evento"]
 ActionType = Literal[
     "create_debt",
     "create_plan",
@@ -47,6 +48,10 @@ ActionType = Literal[
     "create_investment",
     "create_sinking_fund",
     "update_profile",
+    "pay_debt",
+    "settle_plan",
+    "contribute_goal",
+    "save_memory",
 ]
 
 
@@ -58,6 +63,12 @@ class AssistantProfile(BaseModel):
     risk_profile: RiskProfile = "moderado"
     strategy: PayoffStrategy = "avalanche"
     notes: str | None = Field(default=None, max_length=1200)
+
+
+class AssistantNoteInput(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    text: str = Field(min_length=2, max_length=500)
+    category: NoteCategory = "lembrete"
 
 
 class ProposedAction(BaseModel):
@@ -80,16 +91,34 @@ class AssistantMessageRequest(BaseModel):
 
 class ApplyActionsRequest(BaseModel):
     actions: list[ProposedAction] = Field(min_length=1, max_length=25)
+    message_id: str | None = Field(default=None, max_length=64)
 
 
 def _today() -> date:
     return datetime.now(ZoneInfo("America/Bahia")).date()
 
 
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
 def _brl(cents: int) -> str:
     sign = "-" if cents < 0 else ""
     val = abs(cents) / 100
     return f"{sign}R$ " + f"{val:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+
+
+def _prev_month(dt: date) -> str:
+    y, m = (dt.year - 1, 12) if dt.month == 1 else (dt.year, dt.month - 1)
+    return f"{y:04d}-{m:02d}"
+
+
+def _clean_recurring_key(desc: str) -> str:
+    norm = gemini_service._normalizar(desc or "")
+    norm = re.sub(r"\b\d+\s*/\s*\d+\b", "", norm)
+    norm = re.sub(r"\b(?:parcela|mes|ref|fatura)\b", "", norm)
+    norm = re.sub(r"[^a-z\s]", " ", norm)
+    return re.sub(r"\s+", " ", norm).strip()
 
 
 def _simulate_loans(debts: list[dict], extra_monthly: int, strategy: PayoffStrategy) -> dict:
@@ -167,6 +196,377 @@ def _add_months(dt: date, months: int) -> str:
     return f"{nm + 1:02d}/{ny}"
 
 
+def _build_proactive_alerts(
+    data: dict,
+    today_dt: date,
+    *,
+    liquid: int,
+    runway_months: float,
+    priority_loan: dict | None,
+    active_debts: list[dict],
+) -> list[dict[str, Any]]:
+    """Compute proactive high-signal alerts for Overview and Assistant."""
+    today_iso = today_dt.isoformat()
+    in_48h = (today_dt + timedelta(days=2)).isoformat()
+    month = today_iso[:7]
+    days_in_month = calendar.monthrange(today_dt.year, today_dt.month)[1]
+    month_progress = today_dt.day / max(1, days_in_month)
+
+    entries = data.get("entries", [])
+    purchases = data.get("purchases", [])
+    invoices = data.get("invoices", [])
+    plans = data.get("plans", [])
+    budgets = data.get("budgets", [])
+
+    alerts: list[dict[str, Any]] = []
+    scheduled_loan_ids: set[str] = set()
+
+    # 1. Overdue and 48h due plans
+    overdue_rows: list[dict] = []
+    due_soon_rows: list[dict] = []
+    remaining_expense_month = 0
+    for p in plans:
+        for r in p.get("rows", []):
+            if r.get("settled"):
+                continue
+            rday = str(r.get("day", ""))
+            if rday.startswith(month) and r.get("kind") != "entrada":
+                remaining_expense_month += int(r.get("amount", 0))
+            if rday < today_iso:
+                overdue_rows.append(r)
+            elif today_iso <= rday <= in_48h:
+                due_soon_rows.append(r)
+                if "emprestimo" in (r.get("tags") or []):
+                    scheduled_loan_ids.add(p.get("id", ""))
+
+    if overdue_rows:
+        overdue_total = sum(int(r.get("amount", 0)) for r in overdue_rows)
+        first_desc = overdue_rows[0].get("description", "Conta")
+        alerts.append({
+            "id": f"overdue-{month}-{len(overdue_rows)}",
+            "severity": "high",
+            "kind": "overdue",
+            "title": (
+                f"Conta atrasada: {first_desc} ({_brl(int(overdue_rows[0]['amount']))})"
+                if len(overdue_rows) == 1
+                else f"{len(overdue_rows)} contas atrasadas na Agenda ({_brl(overdue_total)})"
+            ),
+            "detail": (
+                f"Venceu em {overdue_rows[0]['day'].split('-')[2]}/{overdue_rows[0]['day'].split('-')[1]}. Dê baixa ou reagende para evitar juros."
+                if len(overdue_rows) == 1
+                else f"Inclui {first_desc} e mais {len(overdue_rows) - 1} pendência(s). Regularize para proteger seu score."
+            ),
+            "cta_label": "Ver Agenda",
+            "target": "Planejamento",
+            "subtab": "Agenda",
+        })
+
+    for r in due_soon_rows[:2]:
+        dd = r["day"].split("-")[2] + "/" + r["day"].split("-")[1]
+        is_income = r.get("kind") == "entrada"
+        alerts.append({
+            "id": f"due48-{r['day']}-{_clean_recurring_key(r.get('description', ''))[:20]}",
+            "severity": "info" if is_income else "high",
+            "kind": "due_soon",
+            "title": f"{'Recebimento' if is_income else 'Vence em até 48h'}: {r['description']} ({_brl(int(r['amount']))})",
+            "detail": f"Previsto para {dd}. Você também pode confirmar no chat da IA dizendo \"já {'recebi' if is_income else 'paguei'} {r['description']}\".",
+            "cta_label": "Abrir Agenda",
+            "target": "Planejamento",
+            "subtab": "Agenda",
+        })
+
+    # Active loans with due_day in next 48h not already alerted via Agenda
+    for d in active_debts:
+        due_day = d.get("due_day")
+        if not due_day:
+            continue
+        if d.get("plan_id") and d.get("plan_id") in scheduled_loan_ids:
+            continue
+        if str(d.get("last_payment_day") or "").startswith(month):
+            continue
+        clamped_due = min(int(due_day), days_in_month)
+        due_dt = date(today_dt.year, today_dt.month, clamped_due)
+        diff = (due_dt - today_dt).days
+        if 0 <= diff <= 2:
+            alerts.append({
+                "id": f"loan-due-{d['id']}-{month}",
+                "severity": "high",
+                "kind": "due_soon",
+                "title": f"Parcela de empréstimo em {diff} dia(s): {d['name']} ({_brl(int(d['min_payment']))})",
+                "detail": f"Vencimento dia {clamped_due:02d}/{today_dt.month:02d}. Evite multa por atraso.",
+                "cta_label": "Ver empréstimo",
+                "target": "Patrimônio",
+                "subtab": "Dívidas",
+            })
+
+    # Unpaid closed invoices due within 48h or overdue
+    for inv in invoices:
+        if inv.get("paid"):
+            continue
+        due_iso = str(inv.get("due", ""))
+        if due_iso <= in_48h:
+            late = due_iso < today_iso
+            dd = due_iso.split("-")[2] + "/" + due_iso.split("-")[1] if len(due_iso) == 10 else due_iso
+            alerts.append({
+                "id": f"inv-{inv.get('id', due_iso)}",
+                "severity": "high",
+                "kind": "invoice_due",
+                "title": f"Fatura {'vencida' if late else 'vence em breve'}: {_brl(int(inv.get('amount', 0)))}",
+                "detail": f"Vencimento em {dd}. Pagar o total evita o rotativo (juros mais altos do mercado).",
+                "cta_label": "Ver Cartões",
+                "target": "Cartões",
+            })
+
+    # 2. Budget pace warning (category exceeding or >=75% before mid-month)
+    month_cat_spent: dict[str, int] = {}
+    for t in [*[e for e in entries if not e.get("invoice")], *purchases]:
+        if t.get("kind") in ("fixo", "variável") and str(t.get("day", "")).startswith(month):
+            cat = str(t.get("category") or "Outros").strip().casefold()
+            net = max(0, int(t.get("amount", 0)) - int(t.get("reimbursable") or 0))
+            month_cat_spent[cat] = month_cat_spent.get(cat, 0) + net
+
+    for b in budgets:
+        if b.get("month") != month:
+            continue
+        limit_amt = int(b.get("amount", 0))
+        if limit_amt <= 0:
+            continue
+        cat_label = str(b.get("category") or "Outros")
+        spent = month_cat_spent.get(cat_label.casefold(), 0)
+        pct = round((spent / limit_amt) * 100)
+        if spent > limit_amt:
+            alerts.append({
+                "id": f"budget-over-{month}-{cat_label.casefold()}",
+                "severity": "high",
+                "kind": "budget_pace",
+                "title": f"Limite estourado em {cat_label}: {pct}% ({_brl(spent)} / {_brl(limit_amt)})",
+                "detail": f"Você passou {_brl(spent - limit_amt)} do teto mensal definido para {cat_label}.",
+                "cta_label": "Ver Limites",
+                "target": "Planejamento",
+                "subtab": "Limites",
+            })
+        elif pct >= 75 and month_progress <= 0.60:
+            rem = max(0, limit_amt - spent)
+            alerts.append({
+                "id": f"budget-pace-{month}-{cat_label.casefold()}",
+                "severity": "medium",
+                "kind": "budget_pace",
+                "title": f"{cat_label} já consumiu {pct}% do limite no dia {today_dt.day}",
+                "detail": f"Restam {_brl(rem)} para os próximos {max(1, days_in_month - today_dt.day)} dias do mês.",
+                "cta_label": "Ajustar ritmo",
+                "target": "Planejamento",
+                "subtab": "Limites",
+            })
+
+    # 3. Silent bill / subscription increase detection
+    cutoff_120 = (today_dt - timedelta(days=120)).isoformat()
+    cutoff_45 = (today_dt - timedelta(days=45)).isoformat()
+    recurring_history: dict[str, dict[str, tuple[int, str]]] = {}
+    for t in [*[e for e in entries if not e.get("invoice")], *purchases]:
+        tday = str(t.get("day", ""))
+        if tday < cutoff_120:
+            continue
+        tags = {str(tg).casefold() for tg in (t.get("tags") or [])}
+        if t.get("kind") != "fixo" and not (tags & {"assinatura", "recorrente", "fixo"}):
+            continue
+        if "emprestimo" in tags or "amortizacao" in tags:
+            continue
+        key = _clean_recurring_key(t.get("description", ""))
+        if len(key) < 3:
+            continue
+        ym = tday[:7]
+        amt = int(t.get("amount", 0))
+        if amt <= 0:
+            continue
+        bucket = recurring_history.setdefault(key, {})
+        # Keep latest record per month
+        if ym not in bucket or tday >= bucket[ym][1]:
+            bucket[ym] = (amt, t.get("description", key.title()))
+
+    for key, ym_map in recurring_history.items():
+        if len(ym_map) < 2:
+            continue
+        ordered_months = sorted(ym_map.keys())
+        latest_ym = ordered_months[-1]
+        prev_ym = ordered_months[-2]
+        if latest_ym < cutoff_45[:7]:
+            continue
+        latest_amt, latest_label = ym_map[latest_ym]
+        prev_amt, _ = ym_map[prev_ym]
+        diff = latest_amt - prev_amt
+        if prev_amt > 0 and diff >= 500 and (diff / prev_amt) >= 0.05:
+            inc_pct = round((diff / prev_amt) * 100)
+            alerts.append({
+                "id": f"inc-{key[:24]}-{latest_ym}",
+                "severity": "medium",
+                "kind": "bill_increase",
+                "title": f"Aumento silencioso: {latest_label} subiu {inc_pct}%",
+                "detail": f"Passou de {_brl(prev_amt)} ({prev_ym}) para {_brl(latest_amt)} ({latest_ym}) · +{_brl(diff)}/mês.",
+                "cta_label": "Analisar",
+                "target": "Análises",
+            })
+
+    # 4. Idle cash alert (liquid checking surplus after upcoming bills buffer)
+    unpaid_inv_month = sum(
+        int(i.get("amount", 0)) for i in invoices if not i.get("paid") and str(i.get("due", "")).startswith(month)
+    )
+    idle_cash = liquid - remaining_expense_month - unpaid_inv_month - 50000
+    if idle_cash >= 50000:
+        if priority_loan and priority_loan.get("interest_rate_annual", 0) > 12.0:
+            alerts.append({
+                "id": f"idle-debt-{month}",
+                "severity": "info",
+                "kind": "idle_cash",
+                "title": f"Caixa parado: {_brl(idle_cash)} livres na conta corrente",
+                "detail": f"Você pode amortizar parte em {priority_loan['name']} ({priority_loan['interest_rate_monthly']}% a.m.) e cortar juros garantidos.",
+                "cta_label": "Amortizar agora",
+                "target": "Patrimônio",
+                "subtab": "Dívidas",
+            })
+        elif runway_months < 6.0:
+            alerts.append({
+                "id": f"idle-reserve-{month}",
+                "severity": "info",
+                "kind": "idle_cash",
+                "title": f"Caixa parado: {_brl(idle_cash)} livres na conta corrente",
+                "detail": f"Mova parte para sua conta Reserva/Investimentos para render CDI (reserva atual: {runway_months} meses).",
+                "cta_label": "Ver Contas",
+                "target": "Contas",
+            })
+
+    severity_rank = {"high": 0, "medium": 1, "info": 2}
+    alerts.sort(key=lambda a: severity_rank.get(a["severity"], 3))
+    return alerts[:10]
+
+
+def _build_briefing(
+    data: dict,
+    today_dt: date,
+    *,
+    recommended_extra_debt: int,
+    priority_loan: dict | None,
+    liquid: int,
+) -> dict[str, Any]:
+    """Build automatic weekly/monthly financial briefing."""
+    today_iso = today_dt.isoformat()
+    in_5d = (today_dt + timedelta(days=5)).isoformat()
+    month = today_iso[:7]
+    prev_m = _prev_month(today_dt)
+
+    entries = data.get("entries", [])
+    purchases = data.get("purchases", [])
+    invoices = data.get("invoices", [])
+    plans = data.get("plans", [])
+
+    def month_expenses_by_cat(ym: str) -> tuple[int, dict[str, int]]:
+        total = 0
+        by_cat: dict[str, int] = {}
+        for t in [*[e for e in entries if not e.get("invoice")], *purchases]:
+            if t.get("kind") in ("fixo", "variável") and str(t.get("day", "")).startswith(ym):
+                net = max(0, int(t.get("amount", 0)) - int(t.get("reimbursable") or 0))
+                cat = str(t.get("category") or "Outros").strip() or "Outros"
+                total += net
+                by_cat[cat] = by_cat.get(cat, 0) + net
+        return total, by_cat
+
+    spent_curr, cats_curr = month_expenses_by_cat(month)
+    spent_prev, cats_prev = month_expenses_by_cat(prev_m)
+    delta_pct = round(((spent_curr - spent_prev) / spent_prev) * 100) if spent_prev > 0 else None
+
+    all_cats = set(cats_curr) | set(cats_prev)
+    cat_diffs = [
+        (cat, cats_curr.get(cat, 0) - cats_prev.get(cat, 0), cats_curr.get(cat, 0), cats_prev.get(cat, 0))
+        for cat in all_cats
+    ]
+    increases = [c for c in cat_diffs if c[1] > 0]
+    savings = [c for c in cat_diffs if c[1] < 0]
+    increases.sort(key=lambda x: -x[1])
+    savings.sort(key=lambda x: x[1])
+    top_increase = (
+        {"category": increases[0][0], "delta": increases[0][1], "current": increases[0][2], "previous": increases[0][3]}
+        if increases
+        else None
+    )
+    top_saving = (
+        {"category": savings[0][0], "delta": abs(savings[0][1]), "current": savings[0][2], "previous": savings[0][3]}
+        if savings
+        else None
+    )
+
+    # Upcoming bills in next 5 days
+    upcoming_items: list[dict[str, Any]] = []
+    for p in plans:
+        for r in p.get("rows", []):
+            if not r.get("settled") and r.get("kind") != "entrada" and today_iso <= str(r.get("day", "")) <= in_5d:
+                upcoming_items.append({
+                    "description": r.get("description", "Conta"),
+                    "day": r["day"],
+                    "amount": int(r.get("amount", 0)),
+                })
+    for inv in invoices:
+        if not inv.get("paid") and today_iso <= str(inv.get("due", "")) <= in_5d:
+            upcoming_items.append({
+                "description": "Fatura do cartão",
+                "day": inv["due"],
+                "amount": int(inv.get("amount", 0)),
+            })
+    upcoming_items.sort(key=lambda x: x["day"])
+    upcoming_total = sum(x["amount"] for x in upcoming_items)
+
+    # Executive highlights
+    highlights: list[str] = []
+    if spent_prev > 0 and delta_pct is not None:
+        if delta_pct <= -5:
+            highlights.append(f"Seus gastos deste mês ({_brl(spent_curr)}) estão {abs(delta_pct)}% abaixo do mês anterior ({_brl(spent_prev)}).")
+        elif delta_pct >= 5:
+            highlights.append(f"Seus gastos deste mês ({_brl(spent_curr)}) estão {delta_pct}% acima do mês anterior ({_brl(spent_prev)}).")
+        else:
+            highlights.append(f"Ritmo de gastos estável: {_brl(spent_curr)} este mês vs {_brl(spent_prev)} no mês passado.")
+    elif spent_curr > 0:
+        highlights.append(f"Total gasto até agora em {month}: {_brl(spent_curr)}.")
+
+    if top_saving and top_saving["delta"] >= 2000:
+        highlights.append(f"Maior economia: {top_saving['category']} caiu {_brl(top_saving['delta'])} em relação ao mês passado.")
+    if top_increase and top_increase["delta"] >= 2000:
+        highlights.append(f"Ponto de atenção: {top_increase['category']} subiu {_brl(top_increase['delta'])} vs mês passado.")
+
+    if upcoming_items:
+        highlights.append(
+            f"Nos próximos 5 dias vencem {len(upcoming_items)} conta(s) somando {_brl(upcoming_total)}."
+        )
+    else:
+        highlights.append("Nenhuma conta pendente vencendo nos próximos 5 dias.")
+
+    if priority_loan and recommended_extra_debt > 0:
+        highlights.append(
+            f"Oportunidade de quitação: direcione {_brl(recommended_extra_debt)} extra para {priority_loan['name']} ({priority_loan['interest_rate_monthly']}% a.m.)."
+        )
+    elif liquid > 50000 and not priority_loan:
+        highlights.append(f"Você tem {_brl(liquid)} em conta líquida — ótimo momento para reforçar reserva ou investir.")
+
+    is_month_closing = today_dt.day >= 25
+    period_label = f"Fechamento de {month}" if is_month_closing else f"Briefing da semana · {today_dt.strftime('%d/%m')}"
+    headline = (
+        f"Resumo automático de {month}: {_brl(spent_curr)} gastos"
+        + (f" · {len(upcoming_items)} vencimento(s) em 5 dias" if upcoming_items else " · semana tranquila")
+    )
+
+    return {
+        "period_label": period_label,
+        "headline": headline,
+        "spent_this_month": spent_curr,
+        "spent_prev_month": spent_prev,
+        "delta_pct": delta_pct,
+        "top_increase": top_increase,
+        "top_saving": top_saving,
+        "upcoming_5d_count": len(upcoming_items),
+        "upcoming_5d_total": upcoming_total,
+        "upcoming_5d_items": upcoming_items[:5],
+        "amortization_opportunity": recommended_extra_debt if priority_loan else 0,
+        "highlights": highlights[:4],
+    }
+
+
 def build_master_plan(data: dict, today_dt: date) -> dict:
     """Compute a complete, actionable financial plan from the user's real ledger and profile."""
     today_iso = today_dt.isoformat()
@@ -181,11 +581,9 @@ def build_master_plan(data: dict, today_dt: date) -> dict:
     purchases = data.get("purchases", [])
     invoices = data.get("invoices", [])
     plans = data.get("plans", [])
-    goals = [g for g in data.get("goals", []) if not g.get("archived")]
     investments = data.get("investments", [])
     debts = data.get("debts", [])
     sinking_funds = data.get("sinking_funds", [])
-    budgets = data.get("budgets", [])
 
     # 1. Account balances
     balances = {a["id"]: int(a.get("opening", 0)) for a in accounts}
@@ -283,7 +681,6 @@ def build_master_plan(data: dict, today_dt: date) -> dict:
     if active_debts:
         max_rate_monthly = max(float(d.get("interest_rate_monthly", 0.0)) for d in active_debts)
         max_rate_annual = ((1 + max_rate_monthly / 100.0) ** 12 - 1) * 100.0
-        # If mini emergency fund (< 1 month essential) is missing, split 30% reserve / 70% debt attack
         if runway_months < 1.0 and focus != "investir":
             recommended_reserve = round(free_after_essentials * 0.30)
             recommended_extra_debt = free_after_essentials - recommended_reserve
@@ -297,8 +694,6 @@ def build_master_plan(data: dict, today_dt: date) -> dict:
             recommended_reserve = round(free_after_essentials * 0.20)
             recommended_invest = free_after_essentials - recommended_extra_debt - recommended_reserve
     else:
-        max_rate_monthly = 0.0
-        max_rate_annual = 0.0
         recommended_extra_debt = 0
         if runway_months < 6.0:
             recommended_reserve = round(free_after_essentials * 0.60)
@@ -395,9 +790,31 @@ def build_master_plan(data: dict, today_dt: date) -> dict:
             "target": "Patrimônio",
         })
 
+    alerts = _build_proactive_alerts(
+        data,
+        today_dt,
+        liquid=liquid,
+        runway_months=runway_months,
+        priority_loan=priority_loan,
+        active_debts=active_debts,
+    )
+    briefing = _build_briefing(
+        data,
+        today_dt,
+        recommended_extra_debt=recommended_extra_debt,
+        priority_loan=priority_loan,
+        liquid=liquid,
+    )
+    notes_list = sorted(
+        data.get("assistant_notes") or [],
+        key=lambda n: str(n.get("created_at") or ""),
+        reverse=True,
+    )
+
     return {
         "today": today_iso,
         "month": month,
+        "ai_status": gemini_service.get_ai_status(),
         "profile": {
             "monthly_net_income": int(profile.get("monthly_net_income") or 0),
             "salary_days": profile.get("salary_days") or [5],
@@ -451,6 +868,24 @@ def build_master_plan(data: dict, today_dt: date) -> dict:
         },
         "salary_allocation": [s for s in salary_allocation if s["amount"] > 0],
         "checklist": checklist[:8],
+        "alerts": alerts,
+        "briefing": briefing,
+        "memories": notes_list[:30],
+    }
+
+
+@router.get("/status")
+def get_ai_status():
+    return gemini_service.get_ai_status()
+
+
+@router.get("/alerts")
+def get_proactive_alerts():
+    plan = build_master_plan(ledger(), _today())
+    return {
+        "alerts": plan["alerts"],
+        "briefing": plan["briefing"],
+        "ai_status": plan["ai_status"],
     }
 
 
@@ -472,9 +907,172 @@ def save_assistant_profile(profile: AssistantProfile):
     return atomic(local_enabled(), store)
 
 
+@router.get("/messages")
+def get_assistant_messages():
+    data = ledger()
+    docs = data.get("assistant_messages") or []
+    found = next((d for d in docs if d.get("id") == "history"), None)
+    return {"messages": (found or {}).get("messages", [])}
+
+
+@router.delete("/messages")
+def clear_assistant_messages():
+    def clear(read, write):
+        write("assistant_messages", "history", {"messages": []})
+
+    atomic(local_enabled(), clear)
+    return {"cleared": True}
+
+
+@router.get("/notes")
+def list_assistant_notes():
+    data = ledger()
+    notes = sorted(
+        data.get("assistant_notes") or [],
+        key=lambda n: str(n.get("created_at") or ""),
+        reverse=True,
+    )
+    return {"notes": notes}
+
+
+@router.post("/notes", status_code=201)
+def create_assistant_note(note: AssistantNoteInput):
+    key = token_hex(10)
+
+    def store(read, write):
+        payload = {
+            "text": note.text,
+            "category": note.category,
+            "created_at": _now_iso(),
+        }
+        write("assistant_notes", key, payload)
+        return {**payload, "id": key}
+
+    return atomic(local_enabled(), store)
+
+
+@router.delete("/notes/{note_id}")
+def delete_assistant_note(note_id: str):
+    def remove(read, write):
+        if read("assistant_notes", note_id) is None:
+            raise HTTPException(404, "Memória não encontrada.")
+        write("assistant_notes", note_id, None)
+
+    atomic(local_enabled(), remove)
+    return {"id": note_id}
+
+
 @router.get("/plan")
 def get_master_plan():
     return build_master_plan(ledger(), _today())
+
+
+# ---- Fuzzy match helpers for update/settle actions ----
+
+def _match_debt(debts: list[dict], debt_id: str | None = None, text: str = "") -> dict | None:
+    active = [d for d in debts if int(d.get("balance", 0)) > 0]
+    if not active:
+        return None
+    if debt_id:
+        found = next((d for d in active if d.get("id") == debt_id), None)
+        if found:
+            return found
+    norm = gemini_service._normalizar(text)
+    if not norm:
+        return active[0] if len(active) == 1 else None
+    scored: list[tuple[int, dict]] = []
+    for d in active:
+        score = 0
+        for field in (d.get("name") or "", d.get("creditor") or ""):
+            fn = gemini_service._normalizar(field)
+            if not fn:
+                continue
+            if fn in norm:
+                score += len(fn) * 2
+            else:
+                tokens = [t for t in fn.split() if len(t) >= 3 and t not in ("emprestimo", "financiamento", "parcela")]
+                score += sum(len(t) for t in tokens if t in norm)
+        if score > 0:
+            scored.append((score, d))
+    if scored:
+        scored.sort(key=lambda x: -x[0])
+        return scored[0][1]
+    return active[0] if len(active) == 1 else None
+
+
+def _match_unsettled_plan_row(
+    plans: list[dict],
+    today_dt: date,
+    *,
+    plan_id: str | None = None,
+    row_index: int | None = None,
+    text: str = "",
+) -> tuple[str, int, dict] | None:
+    if plan_id is not None and row_index is not None:
+        series = next((p for p in plans if p.get("id") == plan_id), None)
+        if series and 0 <= row_index < len(series.get("rows", [])):
+            row = series["rows"][row_index]
+            if not row.get("settled"):
+                return plan_id, row_index, row
+
+    norm = gemini_service._normalizar(text)
+    if not norm:
+        return None
+
+    today_iso = today_dt.isoformat()
+    candidates: list[tuple[int, int, str, int, dict]] = []
+    for p in plans:
+        pid = p.get("id", "")
+        for idx, r in enumerate(p.get("rows", [])):
+            if r.get("settled"):
+                continue
+            desc_n = gemini_service._normalizar(r.get("description", ""))
+            cat_n = gemini_service._normalizar(r.get("category", ""))
+            score = 0
+            if desc_n and desc_n in norm:
+                score += len(desc_n) * 3
+            else:
+                tokens = [t for t in desc_n.split() if len(t) >= 3 and t not in ("conta", "mensal", "parcela")]
+                score += sum(len(t) * 2 for t in tokens if t in norm)
+            if cat_n and len(cat_n) >= 4 and cat_n in norm:
+                score += len(cat_n)
+            if score > 0:
+                try:
+                    rd = date.fromisoformat(str(r.get("day", today_iso)))
+                    dist = abs((rd - today_dt).days)
+                except ValueError:
+                    dist = 999
+                candidates.append((score, -dist, pid, idx, r))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda x: (-x[0], -x[1]))
+    _, _, pid, idx, row = candidates[0]
+    return pid, idx, row
+
+
+def _match_goal(goals: list[dict], goal_id: str | None = None, text: str = "") -> dict | None:
+    active = [g for g in goals if not g.get("archived")]
+    if not active:
+        return None
+    if goal_id:
+        found = next((g for g in active if g.get("id") == goal_id), None)
+        if found:
+            return found
+    norm = gemini_service._normalizar(text)
+    if not norm:
+        return active[0] if len(active) == 1 else None
+    scored: list[tuple[int, dict]] = []
+    for g in active:
+        gn = gemini_service._normalizar(g.get("name", ""))
+        if not gn:
+            continue
+        score = len(gn) * 2 if gn in norm else sum(len(t) for t in gn.split() if len(t) >= 3 and t in norm)
+        if score > 0:
+            scored.append((score, g))
+    if scored:
+        scored.sort(key=lambda x: -x[0])
+        return scored[0][1]
+    return active[0] if len(active) == 1 else None
 
 
 # ---- Conversational AI Assistant + Structured Action Proposer ----
@@ -484,8 +1082,13 @@ class _GeminiAssistantOutput(BaseModel):
     actions: list[ProposedAction] = Field(default_factory=list, max_length=15)
 
 
-def _extract_local_actions(message: str, plan: dict, today_dt: date) -> tuple[str, list[ProposedAction]]:
-    """Deterministic PT-BR life-story parser + CFP financial planner fallback."""
+def _extract_local_actions(
+    message: str,
+    plan: dict,
+    data: dict,
+    today_dt: date,
+) -> tuple[str, list[ProposedAction]]:
+    """Deterministic PT-BR life-story + update/settle parser + CFP financial planner fallback."""
     actions: list[ProposedAction] = []
     norm = gemini_service._normalizar(message)
     clauses = [c.strip() for c in re.split(r"[\n;]+|(?:\.\s+)", message) if c.strip()]
@@ -493,19 +1096,153 @@ def _extract_local_actions(message: str, plan: dict, today_dt: date) -> tuple[st
     detected_salary = 0
     detected_loans = []
     detected_bills = []
+    debts_list = data.get("debts", [])
+    plans_list = data.get("plans", [])
+    goals_list = data.get("goals", [])
+    active_accounts = [a for a in data.get("accounts", []) if not a.get("archived")]
+    acc_name_by_id = {a["id"]: a["name"] for a in active_accounts}
+    cards_list = data.get("cards", [])
+    rules_list = data.get("rules", [])
 
     for clause in clauses:
         cnorm = gemini_service._normalizar(clause)
+        clause_handled_as_update = False
 
-        # 1. Detect salary / monthly income
-        sal_match = re.search(
-            r"(?:ganho|salario|salário|recebo|renda(?:\s+liquida|\s+líquida)?)\s*(?:de\s*)?(?:r\$\s*)?(\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?|\d+(?:[.,]\d{1,2})?)",
+        # 0A. Persistent memory command ("lembre que...", "anote que...", "não esqueça...")
+        mem_m = re.search(
+            r"(?:lembr[ea](?:\s*-?\s*se)?|anot[ea]|guarde|n[aã]o\s+esque[cç]a)\s+(?:que\s+)?(.+)",
             clause,
             flags=re.I,
+        )
+        if mem_m and len(mem_m.group(1).strip()) >= 4:
+            mem_text = mem_m.group(1).strip().rstrip(".")
+            mem_cat: NoteCategory = (
+                "meta" if any(w in cnorm for w in ("quitar", "meta", "objetivo", "juntar"))
+                else "evento" if any(w in cnorm for w in ("ferias", "13", "bonus", "viagem", "julho", "dezembro", "mes que vem"))
+                else "preferencia" if any(w in cnorm for w in ("prefiro", "gosto", "nunca", "sempre"))
+                else "lembrete"
+            )
+            actions.append(
+                ProposedAction(
+                    type="save_memory",
+                    label=f"Guardar na memória da IA: \"{mem_text[:90]}\"",
+                    payload={"text": mem_text[:500], "category": mem_cat},
+                )
+            )
+            clause_handled_as_update = True
+
+        # 0B. Existing debt payment / extra amortization ("amortizei 500 no Nubank", "paguei a parcela do empréstimo Inter")
+        is_amort = any(w in cnorm for w in ("amortiz", "antecip", "abati"))
+        is_pay_verb = any(w in cnorm for w in ("paguei", "ja paguei", "quitei", "dei baixa"))
+        if (is_amort or (is_pay_verb and any(w in cnorm for w in ("emprestimo", "financiamento", "consignado", "parcela")))) and debts_list:
+            matched_debt = _match_debt(debts_list, text=clause)
+            if matched_debt:
+                amt_m = re.search(
+                    r"(?:r\$\s*)?(\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?|\d+(?:[.,]\d{1,2})?)(?!\s*%|\s*x\b|\s*parcelas?)",
+                    clause,
+                    flags=re.I,
+                )
+                pay_cents = (
+                    round(gemini_service._parse_brl_number(amt_m.group(1)) * 100)
+                    if amt_m
+                    else int(matched_debt.get("min_payment", 0))
+                )
+                if pay_cents > 0:
+                    pkind = "extra" if (is_amort or "extra" in cnorm) else "installment"
+                    kind_label = "Amortização extra" if pkind == "extra" else "Parcela mensal"
+                    actions.append(
+                        ProposedAction(
+                            type="pay_debt",
+                            label=f"{kind_label} de {_brl(pay_cents)} em {matched_debt['name']}",
+                            payload={
+                                "debt_id": matched_debt["id"],
+                                "debt_name": matched_debt["name"],
+                                "amount": pay_cents,
+                                "payment_kind": pkind,
+                                "day": today_dt.isoformat(),
+                                "record_entry": True,
+                            },
+                        )
+                    )
+                    clause_handled_as_update = True
+
+        # 0C. Settle existing pending plan in Agenda ("já paguei o aluguel", "recebi o salário", "paguei a internet")
+        if not clause_handled_as_update and any(w in cnorm for w in ("paguei", "ja paguei", "quitei", "recebi", "caiu", "dei baixa")):
+            matched_plan = _match_unsettled_plan_row(plans_list, today_dt, text=clause)
+            if matched_plan:
+                pid, ridx, row = matched_plan
+                amt_m = re.search(
+                    r"(?:r\$\s*)?(\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?|\d+(?:[.,]\d{1,2})?)(?!\s*%)",
+                    clause,
+                    flags=re.I,
+                )
+                eff_amount = (
+                    round(gemini_service._parse_brl_number(amt_m.group(1)) * 100)
+                    if amt_m and gemini_service._parse_brl_number(amt_m.group(1)) >= 1
+                    else int(row.get("amount", 0))
+                )
+                verb = "Confirmar recebimento" if row.get("kind") == "entrada" else "Dar baixa na Agenda"
+                actions.append(
+                    ProposedAction(
+                        type="settle_plan",
+                        label=f"{verb}: {row['description']} ({_brl(eff_amount)})",
+                        payload={
+                            "plan_id": pid,
+                            "row_index": ridx,
+                            "description": row["description"],
+                            "amount": eff_amount,
+                            "day": today_dt.isoformat(),
+                        },
+                    )
+                )
+                clause_handled_as_update = True
+
+        # 0D. Contribute / withdraw existing goal ("guardei 400 na reserva", "aportei 300 na meta viagem")
+        if not clause_handled_as_update and any(w in cnorm for w in ("guardei", "aportei", "coloquei na", "reservei", "resgatei", "tirei da")):
+            matched_goal = _match_goal(goals_list, text=clause)
+            amt_m = re.search(
+                r"(?:r\$\s*)?(\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?|\d+(?:[.,]\d{1,2})?)(?!\s*%)",
+                clause,
+                flags=re.I,
+            )
+            if matched_goal and amt_m:
+                g_cents = round(gemini_service._parse_brl_number(amt_m.group(1)) * 100)
+                if g_cents > 0:
+                    direction = "withdraw" if any(w in cnorm for w in ("resgatei", "tirei")) else "add"
+                    actions.append(
+                        ProposedAction(
+                            type="contribute_goal",
+                            label=f"{'Resgatar' if direction == 'withdraw' else 'Aportar'} {_brl(g_cents)} na meta {matched_goal['name']}",
+                            payload={
+                                "goal_id": matched_goal["id"],
+                                "goal_name": matched_goal["name"],
+                                "amount": g_cents,
+                                "direction": direction,
+                            },
+                        )
+                    )
+                    clause_handled_as_update = True
+
+        if clause_handled_as_update:
+            continue
+
+        clause_handled_as_plan_or_debt = False
+
+        # 1. Detect recurring monthly salary / income (avoid hijacking one-off "recebi pagamento hoje")
+        is_one_off_receipt = bool(re.search(r"\b(recebi|caiu|entrou|depositaram|hoje|ontem|anteontem)\b", cnorm))
+        sal_match = (
+            None
+            if is_one_off_receipt
+            else re.search(
+                r"(?:ganho|salario|salário|recebo|renda(?:\s+liquida|\s+líquida)?)\s*(?:de\s*)?(?:r\$\s*)?(\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?|\d+(?:[.,]\d{1,2})?)",
+                clause,
+                flags=re.I,
+            )
         )
         if sal_match:
             cents = round(gemini_service._parse_brl_number(sal_match.group(1)) * 100)
             if cents >= 50000:
+                clause_handled_as_plan_or_debt = True
                 detected_salary = cents
                 day_m = re.search(r"\bdia\s+(\d{1,2})\b", clause, flags=re.I)
                 sal_day = min(28, max(1, int(day_m.group(1)))) if day_m else 5
@@ -533,9 +1270,8 @@ def _extract_local_actions(message: str, plan: dict, today_dt: date) -> tuple[st
                     )
                 )
 
-        # 2. Detect loans / debts
+        # 2. Detect new loans / debts
         if any(w in cnorm for w in ("emprestimo", "financiamento", "consignado", "divida", "parcela do banco")):
-            # Try to extract loan name/bank, balance, monthly payment, interest rate, installments
             nums = [
                 (m.group(0), round(gemini_service._parse_brl_number(m.group(1)) * 100), m.start())
                 for m in re.finditer(r"(?:r\$\s*)?(\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?|\d+(?:[.,]\d{1,2})?)(?!\s*%|\s*x\b|\s*parcelas?|\s*meses?)", clause, flags=re.I)
@@ -549,9 +1285,9 @@ def _extract_local_actions(message: str, plan: dict, today_dt: date) -> tuple[st
             due_m = re.search(r"\bdia\s+(\d{1,2})\b", clause, flags=re.I)
             due_day = min(31, max(1, int(due_m.group(1)))) if due_m else 10
 
-            # Filter out day numbers from nums
             money_vals = [c for _, c, _ in nums if c >= 5000]
             if money_vals:
+                clause_handled_as_plan_or_debt = True
                 balance = max(money_vals)
                 min_pay = min(money_vals) if len(money_vals) >= 2 and min(money_vals) < balance else max(10000, round(balance / (total_inst or 18)))
                 bank_m = re.search(r"\b(nubank|inter|itau|itaú|bradesco|santander|caixa|bb|banco do brasil|c6|picpay|mercado pago|pan|bmg|safra|sicoob|sicredi)\b", clause, flags=re.I)
@@ -585,7 +1321,7 @@ def _extract_local_actions(message: str, plan: dict, today_dt: date) -> tuple[st
                     )
                 )
 
-        # 3. Detect recurring fixed bills (aluguel, internet, luz, água, condomínio, academia, plano)
+        # 3. Detect recurring fixed bills
         for bill_kw, bill_name, bill_cat in (
             ("aluguel", "Aluguel", "Moradia"),
             ("condominio", "Condomínio", "Moradia"),
@@ -609,6 +1345,7 @@ def _extract_local_actions(message: str, plan: dict, today_dt: date) -> tuple[st
                 if bm:
                     cents = round(gemini_service._parse_brl_number(bm.group(1)) * 100)
                     if cents >= 1000:
+                        clause_handled_as_plan_or_debt = True
                         dm = re.search(r"\bdia\s+(\d{1,2})\b", clause, flags=re.I)
                         dd = min(28, max(1, int(dm.group(1)))) if dm else 10
                         detected_bills.append((bill_name, cents))
@@ -627,7 +1364,55 @@ def _extract_local_actions(message: str, plan: dict, today_dt: date) -> tuple[st
                             )
                         )
 
-    # 4. If user asked to create budgets/goals or gave salary + loans, suggest smart budget & emergency goal
+        # 3.5 Detect one-off income or expense entry ("recebi R$ 2.500 hoje", "gastei R$ 85 no mercado")
+        if not clause_handled_as_plan_or_debt and re.search(r"\d", clause):
+            entry_trigger = re.search(
+                r"\b(recebi|caiu|entrou|depositaram|faturei|vendi|gastei|comprei|paguei|lance|lanca|registra|registre|adiciona|adicione)\b",
+                cnorm,
+            )
+            if entry_trigger:
+                parsed = gemini_service._fallback_parse_finance_entry(
+                    clause, active_accounts, cards_list, rules_list, today_dt.isoformat()
+                )
+                amt = parsed.get("amount")
+                if amt and amt > 0:
+                    ekind = parsed.get("kind", "variável")
+                    ecat = parsed.get("category") or ("Recebimentos" if ekind == "entrada" else "Outros")
+                    raw_desc = parsed.get("description") or ""
+                    clean_desc = re.sub(
+                        r"^(?:recebi|caiu|entrou|depositaram|faturei|vendi|gastei|comprei|paguei|lance|lança|lanca|registra|registre|adiciona|adicione)\s+",
+                        "",
+                        raw_desc,
+                        flags=re.I,
+                    ).strip(" -–·,.")
+                    if not clean_desc or clean_desc.lower() in ("um", "uma", "o", "a", "reais"):
+                        clean_desc = "Pagamento recebido" if ekind == "entrada" else ecat
+                    else:
+                        clean_desc = clean_desc[0].upper() + clean_desc[1:]
+                    acc_id = parsed.get("account") or (active_accounts[0]["id"] if active_accounts else None)
+                    acc_label = f" · {acc_name_by_id[acc_id]}" if acc_id and acc_id in acc_name_by_id else ""
+                    verb_lbl = "Registrar entrada" if ekind == "entrada" else "Registrar gasto"
+                    entry_payload: dict[str, Any] = {
+                        "description": clean_desc[:160],
+                        "category": ecat if ecat != "Sem categoria" else ("Recebimentos" if ekind == "entrada" else "Outros"),
+                        "kind": ekind,
+                        "day": parsed.get("day") or today_dt.isoformat(),
+                        "amount": amt,
+                        "scope": parsed.get("scope") or "pessoal",
+                    }
+                    if acc_id:
+                        entry_payload["account"] = acc_id
+                    if parsed.get("tags"):
+                        entry_payload["tags"] = parsed["tags"]
+                    actions.append(
+                        ProposedAction(
+                            type="create_entry",
+                            label=f"{verb_lbl}: {entry_payload['description']} · {_brl(amt)}{acc_label}",
+                            payload=entry_payload,
+                        )
+                    )
+
+    # 4. Suggest starter goal + budgets when onboarding salary + plan request
     if detected_salary > 0 and any(w in norm for w in ("quitar", "plano", "organizar", "guardar", "planeja")):
         mini_reserve = max(100000, round(detected_salary * 1.5))
         actions.append(
@@ -652,10 +1437,9 @@ def _extract_local_actions(message: str, plan: dict, today_dt: date) -> tuple[st
             )
         )
 
-    # Build a rich, clear CFP response
     lines: list[str] = []
     if actions:
-        lines.append(f"Entendi tudo que você me contou! Organizei **{len(actions)} ação(ões) pronta(s)** abaixo para configurar seu financeiro automaticamente com 1 clique:")
+        lines.append(f"Entendi tudo que você me contou! Preparei **{len(actions)} ação(ões) pronta(s)** abaixo para aplicar no seu financeiro com 1 clique:")
         if detected_salary:
             lines.append(f"- **Salário identificado:** {_brl(detected_salary)}/mês")
         if detected_loans:
@@ -665,8 +1449,11 @@ def _extract_local_actions(message: str, plan: dict, today_dt: date) -> tuple[st
             lines.append(f"- **Empréstimos identificados:** {len(detected_loans)} contrato(s), saldo total {_brl(total_l)}, parcelas {_brl(total_p)}/mês.")
             lines.append(f"- **Prioridade #1 (Avalanche):** atacar **{top[0]}** ({top[2]}% a.m.) primeiro com toda sobra extra mensal para cortar juros rapidamente.")
         if detected_bills:
-            lines.append(f"- **Contas fixas identificadas:** " + ", ".join(f"{n} ({_brl(v)})" for n, v in detected_bills))
-        lines.append("\nRevise as caixas abaixo e clique em **Aplicar ações selecionadas** — eu cadastro os empréstimos, agendo as parcelas e atualizo seu plano de quitação imediatamente.")
+            lines.append("- **Contas fixas identificadas:** " + ", ".join(f"{n} ({_brl(v)})" for n, v in detected_bills))
+        for a in actions:
+            if a.type in ("create_entry", "pay_debt", "settle_plan", "contribute_goal", "save_memory"):
+                lines.append(f"- {a.label}")
+        lines.append("\nRevise as caixas abaixo e clique em **Aplicar ações selecionadas** — eu atualizo tudo e recalculo seu plano imediatamente.")
     else:
         lp = plan["loan_plan"]
         snap = plan["snapshot"]
@@ -683,9 +1470,40 @@ def _extract_local_actions(message: str, plan: dict, today_dt: date) -> tuple[st
             lines.append(f"- **Investir ou quitar?** {lp['verdict']}")
         else:
             lines.append(f"- **Sem empréstimos cadastrados.** {lp['verdict']}")
-        lines.append("\n💡 *Dica: você pode me contar sua vida em texto livre — por exemplo: \"Ganho R$ 5.500 dia 5, tenho um empréstimo no Nubank de R$ 10.000 pagando R$ 620 a 3,5% a.m. em 24x e pago R$ 1.500 de aluguel dia 10\" — e eu monto e executo todo o cadastro e o plano para você!*")
+        if plan.get("memories"):
+            lines.append(f"- **Memórias ativas:** lembro de {len(plan['memories'])} anotação(ões) sua(s), como \"{plan['memories'][0]['text'][:80]}\".")
+        lines.append("\n💡 *Dica: você pode cadastrar, dar baixa ou amortizar pelo chat — ex.: \"já paguei o aluguel\", \"amortizei R$ 500 no Nubank\", \"guardei R$ 300 na reserva\" ou \"lembre que em julho recebo férias\".*")
 
     return "\n".join(lines), actions
+
+
+def _append_chat_turns(user_text: str, assistant_reply: str, actions_json: list[dict], source: str) -> str:
+    """Persist user + assistant turns into cloud/SQLite ledger (`assistant_messages/history`)."""
+    assistant_msg_id = token_hex(8)
+    now = _now_iso()
+
+    def store(read, write):
+        doc = read("assistant_messages", "history") or {"messages": []}
+        msgs = list(doc.get("messages") or [])
+        msgs.append({
+            "id": token_hex(8),
+            "role": "user",
+            "text": user_text,
+            "created_at": now,
+        })
+        msgs.append({
+            "id": assistant_msg_id,
+            "role": "assistant",
+            "text": assistant_reply,
+            "source": source,
+            "actions": actions_json,
+            "applied": False,
+            "created_at": now,
+        })
+        write("assistant_messages", "history", {"messages": msgs[-40:]})
+
+    atomic(local_enabled(), store)
+    return assistant_msg_id
 
 
 @router.post("/assistant")
@@ -695,15 +1513,36 @@ def assistant_converse(request: Request, payload: AssistantMessageRequest):
     today_dt = _today()
     plan = build_master_plan(data, today_dt)
 
+    reply_text = ""
+    actions_json: list[dict] = []
+    source = "local"
+
     if gemini_service.client is not None and gemini_service.types is not None:
         try:
+            pending_plans = []
+            for p in data.get("plans", []):
+                for idx, r in enumerate(p.get("rows", [])):
+                    if not r.get("settled") and len(pending_plans) < 25:
+                        pending_plans.append({
+                            "plan_id": p["id"],
+                            "row_index": idx,
+                            "description": r.get("description"),
+                            "category": r.get("category"),
+                            "kind": r.get("kind"),
+                            "day": r.get("day"),
+                            "amount": r.get("amount"),
+                        })
             context = {
                 "today": today_dt.isoformat(),
                 "accounts": [{"id": a["id"], "name": a["name"], "type": a.get("type", "checking")} for a in data.get("accounts", []) if not a.get("archived")],
                 "debts": data.get("debts", []),
+                "pending_plans": pending_plans,
                 "goals": data.get("goals", []),
+                "memories": plan.get("memories", []),
+                "alerts": plan.get("alerts", []),
+                "briefing": plan.get("briefing", {}),
                 "investments_count": len(data.get("investments", [])),
-                "master_plan": plan,
+                "master_plan": {k: v for k, v in plan.items() if k not in ("memories", "alerts", "briefing")},
             }
             history_str = "\n".join(
                 f"{'Usuário' if t.role == 'user' else 'Assistente'}: {t.text}" for t in payload.history[-8:]
@@ -711,11 +1550,15 @@ def assistant_converse(request: Request, payload: AssistantMessageRequest):
             prompt = f"""Você é a Assistente Financeira Pessoal completa do usuário dentro do app Dinheiro (especialista em finanças pessoais brasileiras, quitação de empréstimos, orçamento, reserva de emergência, salário e investimentos).
 
 Seu papel:
-1. Ouvir o que o usuário conta sobre a vida financeira (salário, empréstimos, dívidas, contas fixas, objetivos, dúvidas) e responder em português do Brasil com cálculos exatos, clareza e empatia.
-2. Sempre que o usuário informar novos dados (salário, empréstimos, contas fixas, gastos, metas, investimentos, despesas sazonais, preferências) OU pedir para você organizar/criar o plano no app, gere ações estruturadas em `actions` para que ele confirme e execute em 1 clique!
+1. Ouvir o que o usuário conta sobre a vida financeira (salário, empréstimos, dívidas, contas fixas, pagamentos realizados, amortizações, metas, lembretes pessoais) e responder em português do Brasil com cálculos exatos, clareza e empatia.
+2. Sempre que o usuário informar novos dados OU avisar que pagou uma conta / amortizou um empréstimo / guardou dinheiro numa meta / quer que você lembre de algo no futuro, gere ações estruturadas em `actions` para que ele confirme e execute em 1 clique!
 
 Tipos de ações suportados em `actions` (todos os valores monetários em CENTAVOS inteiros, ex.: R$ 1.200,00 = 120000):
 - `create_debt`: payload = {{ "name", "loan_type" ("pessoal"|"consignado"|"financiamento"|"cartao"|"familiar"|"outro"), "balance", "original_amount", "interest_rate_monthly" (float % a.m.), "min_payment", "total_installments" (int|null), "paid_installments" (int), "due_day" (1-31), "creditor", "schedule_in_agenda": true }}
+- `pay_debt`: registrar parcela paga ou amortização extra em empréstimo existente. payload = {{ "debt_id" (id real do contexto), "debt_name", "amount", "payment_kind" ("installment"|"extra"), "day" ("{today_dt.isoformat()}"), "record_entry": true }}
+- `settle_plan`: dar baixa em conta/salário pendente na Agenda. payload = {{ "plan_id" (id real de pending_plans), "row_index" (int), "description", "amount", "day" ("{today_dt.isoformat()}") }}
+- `contribute_goal`: aportar ou resgatar de meta existente. payload = {{ "goal_id" (id real de goals), "goal_name", "amount", "direction" ("add"|"withdraw") }}
+- `save_memory`: salvar lembrança/evento/preferência importante na memória permanente da IA. payload = {{ "text", "category" ("meta"|"lembrete"|"preferencia"|"evento") }}
 - `create_plan`: payload = {{ "description", "category", "kind" ("entrada"|"fixo"|"variável"), "day" ("YYYY-MM-DD"), "amount", "months" (1-120), "estimated" (bool) }}
 - `create_entry`: payload = {{ "description", "category", "kind" ("entrada"|"fixo"|"variável"), "day" ("YYYY-MM-DD"), "amount" }}
 - `create_goal`: payload = {{ "name", "target", "current", "deadline" ("YYYY-MM-DD"|null) }}
@@ -724,7 +1567,7 @@ Tipos de ações suportados em `actions` (todos os valores monetários em CENTAV
 - `create_sinking_fund`: payload = {{ "name", "target_amount", "saved_amount", "due_date" ("YYYY-MM-DD"), "recurrence" ("annual"|"semiannual"|"once") }}
 - `update_profile`: payload = {{ "monthly_net_income", "salary_days": [5], "primary_focus" ("quitar_dividas"|"reserva"|"investir"|"equilibrado"), "strategy" ("avalanche"|"snowball"), "notes" }}
 
-Se o usuário estiver apenas fazendo uma pergunta consultiva (sem novos dados para cadastrar), retorne `actions: []`.
+Se o usuário estiver apenas fazendo uma pergunta consultiva (sem novos dados, baixas ou lembretes), retorne `actions: []`.
 
 Contexto atual real do usuário:
 <contexto>
@@ -752,32 +1595,42 @@ Mensagem atual do usuário:
             elif parsed is not None and not isinstance(parsed, _GeminiAssistantOutput):
                 parsed = _GeminiAssistantOutput.model_validate(parsed)
             if parsed is not None:
-                return {
-                    "reply": parsed.reply,
-                    "actions": [a.model_dump(mode="json") for a in parsed.actions],
-                    "source": "gemini",
-                }
+                reply_text = parsed.reply
+                actions_json = [a.model_dump(mode="json") for a in parsed.actions]
+                source = "gemini"
         except Exception:
             logger.exception("Falha na Assistente IA Gemini; usando motor local.")
 
-    reply, actions = _extract_local_actions(payload.message, plan, today_dt)
+    if not reply_text:
+        reply_text, actions = _extract_local_actions(payload.message, plan, data, today_dt)
+        actions_json = [a.model_dump(mode="json") for a in actions]
+        source = "local"
+
+    msg_id = _append_chat_turns(payload.message, reply_text, actions_json, source)
     return {
-        "reply": reply,
-        "actions": [a.model_dump(mode="json") for a in actions],
-        "source": "local",
+        "message_id": msg_id,
+        "reply": reply_text,
+        "actions": actions_json,
+        "source": source,
     }
 
 
 @router.post("/apply-actions")
 def apply_assistant_actions(payload: ApplyActionsRequest):
-    """Execute user-confirmed AI actions atomically in the ledger."""
+    """Execute user-confirmed AI actions atomically in the ledger (Firestore read-before-write safe)."""
     today_dt = _today()
 
     def execute(read, write):
+        # Pre-read all required collections BEFORE any write (Firestore transaction invariant)
         accounts_map = read("accounts", None)
+        debts_map = read("debts", None)
+        plans_map = read("plans", None)
+        goals_map = read("goals", None)
+        existing_profile = read("assistant_profile", "main") or AssistantProfile().model_dump()
+        chat_doc = read("assistant_messages", "history") if payload.message_id else None
+
         active_accounts = [aid for aid, a in accounts_map.items() if not a.get("archived")]
         default_acc = active_accounts[0] if active_accounts else None
-        existing_profile = read("assistant_profile", "main") or AssistantProfile().model_dump()
 
         results = []
         for action in payload.actions:
@@ -820,9 +1673,124 @@ def apply_assistant_actions(payload: ApplyActionsRequest):
                         account=debt.account if debt.account in active_accounts else default_acc,
                         tags=["emprestimo"],
                     )
-                    write("plans", plan_key, {"rows": build_plan_installments(plan_obj, plan_obj.months)})
+                    rows = build_plan_installments(plan_obj, plan_obj.months)
+                    write("plans", plan_key, {"rows": rows})
+                    plans_map[plan_key] = {"rows": rows}
                     debt_data["plan_id"] = plan_key
                 write("debts", key, debt_data)
+                debts_map[key] = debt_data
+                results.append({"id": action.id, "type": action.type, "created_id": key, "status": "ok"})
+
+            elif action.type == "pay_debt":
+                debts_list = [{**d, "id": did} for did, d in debts_map.items()]
+                target = _match_debt(debts_list, debt_id=p.get("debt_id"), text=str(p.get("debt_name") or action.label))
+                if not target:
+                    raise HTTPException(404, "Empréstimo correspondente não encontrado para registrar pagamento.")
+                did = target["id"]
+                debt_rec = dict(debts_map[did])
+                pay_amt = int(p.get("amount") or debt_rec.get("min_payment") or 0)
+                if pay_amt <= 0:
+                    raise HTTPException(422, "Valor do pagamento de empréstimo deve ser maior que zero.")
+                pay_kind = "extra" if p.get("payment_kind") == "extra" else "installment"
+                pay_day = str(p.get("day") or today_dt.isoformat())
+                debt_rec["balance"] = max(0, int(debt_rec.get("balance", 0)) - pay_amt)
+                debt_rec["last_payment_day"] = pay_day
+                if pay_kind == "installment":
+                    next_paid = int(debt_rec.get("paid_installments", 0)) + 1
+                    total_i = debt_rec.get("total_installments")
+                    debt_rec["paid_installments"] = min(next_paid, total_i) if total_i else next_paid
+                write("debts", did, debt_rec)
+                debts_map[did] = debt_rec
+
+                acc_id = p.get("account") if p.get("account") in active_accounts else default_acc
+                if p.get("record_entry", True) and acc_id:
+                    entry_id = token_hex(10)
+                    label_prefix = "Amortização extra" if pay_kind == "extra" else "Parcela"
+                    entry_payload = {
+                        "description": f"{label_prefix} · {debt_rec['name']}",
+                        "category": "Empréstimos",
+                        "kind": "fixo" if pay_kind == "installment" else "variável",
+                        "amount": pay_amt,
+                        "account": acc_id,
+                        "day": pay_day,
+                        "tags": ["emprestimo", "amortizacao"] if pay_kind == "extra" else ["emprestimo"],
+                    }
+                    write("entries", entry_id, entry_payload)
+                results.append({"id": action.id, "type": action.type, "updated_id": did, "status": "ok"})
+
+            elif action.type == "settle_plan":
+                plans_list = [{**pl, "id": pid} for pid, pl in plans_map.items()]
+                matched = _match_unsettled_plan_row(
+                    plans_list,
+                    today_dt,
+                    plan_id=p.get("plan_id"),
+                    row_index=p.get("row_index"),
+                    text=str(p.get("description") or action.label),
+                )
+                if not matched:
+                    raise HTTPException(404, "Agendamento pendente não encontrado para dar baixa.")
+                pid, ridx, _ = matched
+                series = {"rows": [dict(r) for r in plans_map[pid]["rows"]]}
+                row = series["rows"][ridx]
+                acc_id = p.get("account") if p.get("account") in active_accounts else (
+                    row.get("account") if row.get("account") in active_accounts else default_acc
+                )
+                if not acc_id:
+                    raise HTTPException(409, "Cadastre ao menos uma conta ativa antes de dar baixa em agendamentos.")
+                eff_amount = int(p.get("amount") or row.get("amount") or 0)
+                if eff_amount <= 0:
+                    raise HTTPException(422, "Valor da baixa deve ser maior que zero.")
+                pay_day = str(p.get("day") or today_dt.isoformat())
+                entry_id = token_hex(10)
+                extras = {k: row[k] for k in ("notes", "tags", "scope", "quote_id") if row.get(k)}
+                write("entries", entry_id, {
+                    "description": row["description"],
+                    "category": row["category"],
+                    "kind": row["kind"],
+                    "amount": eff_amount,
+                    "account": acc_id,
+                    "day": pay_day,
+                    **extras,
+                })
+                row.update(
+                    method="debit",
+                    account=acc_id,
+                    card=None,
+                    settled=entry_id,
+                    settled_day=pay_day,
+                    settled_amount=eff_amount,
+                )
+                write("plans", pid, series)
+                plans_map[pid] = series
+                results.append({"id": action.id, "type": action.type, "updated_id": pid, "entry_id": entry_id, "status": "ok"})
+
+            elif action.type == "contribute_goal":
+                goals_list = [{**g, "id": gid} for gid, g in goals_map.items()]
+                target_goal = _match_goal(goals_list, goal_id=p.get("goal_id"), text=str(p.get("goal_name") or action.label))
+                if not target_goal:
+                    raise HTTPException(404, "Meta correspondente não encontrada.")
+                gid = target_goal["id"]
+                grec = dict(goals_map[gid])
+                amt = int(p.get("amount") or 0)
+                if amt <= 0:
+                    raise HTTPException(422, "Valor do aporte na meta deve ser maior que zero.")
+                direction = "withdraw" if p.get("direction") == "withdraw" else "add"
+                grec["current"] = max(0, int(grec.get("current", 0)) + (-amt if direction == "withdraw" else amt))
+                write("goals", gid, grec)
+                goals_map[gid] = grec
+                results.append({"id": action.id, "type": action.type, "updated_id": gid, "status": "ok"})
+
+            elif action.type == "save_memory":
+                note_in = AssistantNoteInput.model_validate({
+                    "text": p.get("text") or action.label,
+                    "category": p.get("category") or "lembrete",
+                })
+                key = token_hex(10)
+                write("assistant_notes", key, {
+                    "text": note_in.text,
+                    "category": note_in.category,
+                    "created_at": _now_iso(),
+                })
                 results.append({"id": action.id, "type": action.type, "created_id": key, "status": "ok"})
 
             elif action.type == "create_plan":
@@ -832,11 +1800,13 @@ def apply_assistant_actions(payload: ApplyActionsRequest):
                     p["day"] = today_dt.isoformat()
                 plan_obj = Plan.model_validate(p)
                 key = token_hex(10)
-                write("plans", key, {"rows": build_plan_installments(plan_obj, plan_obj.months)})
+                rows = build_plan_installments(plan_obj, plan_obj.months)
+                write("plans", key, {"rows": rows})
+                plans_map[key] = {"rows": rows}
                 results.append({"id": action.id, "type": action.type, "created_id": key, "status": "ok"})
 
             elif action.type == "create_entry":
-                if not p.get("account"):
+                if not p.get("account") or p.get("account") not in active_accounts:
                     if not default_acc:
                         raise HTTPException(409, "Cadastre ao menos uma conta ativa antes de lançar movimentações.")
                     p["account"] = default_acc
@@ -850,7 +1820,9 @@ def apply_assistant_actions(payload: ApplyActionsRequest):
             elif action.type == "create_goal":
                 goal_obj = Goal.model_validate(p)
                 key = token_hex(10)
-                write("goals", key, goal_obj.model_dump(mode="json"))
+                gdata = goal_obj.model_dump(mode="json")
+                write("goals", key, gdata)
+                goals_map[key] = gdata
                 results.append({"id": action.id, "type": action.type, "created_id": key, "status": "ok"})
 
             elif action.type == "set_budget":
@@ -873,7 +1845,16 @@ def apply_assistant_actions(payload: ApplyActionsRequest):
                 write("sinking_funds", key, sf_obj.model_dump(mode="json", exclude_none=True))
                 results.append({"id": action.id, "type": action.type, "created_id": key, "status": "ok"})
 
+        if payload.message_id and chat_doc is not None:
+            msgs = [dict(m) for m in (chat_doc.get("messages") or [])]
+            changed = False
+            for m in msgs:
+                if m.get("id") == payload.message_id:
+                    m["applied"] = True
+                    changed = True
+            if changed:
+                write("assistant_messages", "history", {"messages": msgs})
+
         return {"applied": len(results), "results": results}
 
     return atomic(local_enabled(), execute)
-
