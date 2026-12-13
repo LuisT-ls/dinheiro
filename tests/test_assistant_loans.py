@@ -372,6 +372,40 @@ class AssistantAndLoansTests(unittest.TestCase):
         self.assertEqual(len(paid_invoices), 1)
         self.assertEqual(data_after["cards"][0]["used"], 40000)
 
+    def test_clt_gross_salary_split_and_deductions(self):
+        msg = (
+            "Recebo no bruto 3000 reais por mês, dividido em 60% dia 5 e 40% dia 20\n"
+            "As datas podem variar, mas em média é todo dia 5 e 20 de todo mês\n"
+            "Tem o abatimento do INSS e transporte"
+        )
+        res = self.client.post("/api/finance/ai/assistant", json={"message": msg})
+        self.assertEqual(res.status_code, 200, res.text)
+        body = res.json()
+        actions = body["actions"]
+        types = [a["type"] for a in actions]
+        self.assertEqual(types, ["update_profile", "create_plan", "create_plan", "save_memory"])
+        # Gross 3000 - INSS 253.41 - VT 180.00 = 2566.59 (256659 cents)
+        self.assertEqual(actions[0]["payload"]["monthly_net_income"], 256659)
+        self.assertEqual(actions[0]["payload"]["salary_days"], [5, 20])
+        # Day 5 (60% net after deductions = 136659) and Day 20 (40% adiantamento = 120000)
+        self.assertEqual(actions[1]["payload"]["amount"] + actions[2]["payload"]["amount"], 256659)
+        self.assertTrue(actions[1]["payload"]["estimated"])
+        self.assertTrue(actions[2]["payload"]["estimated"])
+        self.assertIn("2.566,59", body["reply"])
+
+        applied = self.client.post(
+            "/api/finance/ai/apply-actions",
+            json={"actions": actions, "message_id": body["message_id"]},
+        )
+        self.assertEqual(applied.status_code, 200, applied.text)
+        self.assertEqual(applied.json()["applied"], 4)
+
+        plan = self.client.get("/api/finance/ai/plan").json()
+        self.assertEqual(plan["profile"]["monthly_net_income"], 256659)
+        self.assertEqual(plan["profile"]["salary_days"], [5, 20])
+        self.assertEqual(len(plan["memories"]), 1)
+
+
 
 
 

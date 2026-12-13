@@ -1256,9 +1256,66 @@ def _compute_account_balances(accounts: list[dict], entries: list[dict]) -> dict
 
 # ---- Conversational AI Assistant + Structured Action Proposer ----
 
+class _GeminiRawAction(BaseModel):
+    type: ActionType
+    label: str = Field(min_length=1, max_length=220)
+    payload_json: str = Field(
+        default="{}",
+        description="Objeto JSON serializado como string com os campos do payload da ação.",
+    )
+
+
+class _GeminiAssistantRawOutput(BaseModel):
+    reply: str = Field(min_length=1, max_length=6000)
+    actions: list[_GeminiRawAction] = Field(default_factory=list, max_length=15)
+
+
 class _GeminiAssistantOutput(BaseModel):
     reply: str = Field(min_length=1, max_length=6000)
     actions: list[ProposedAction] = Field(default_factory=list, max_length=15)
+
+
+def _estimate_clt_net_salary(gross_cents: int, *, include_inss: bool, include_vt: bool, include_irrf: bool = True) -> dict[str, int]:
+    """Calculate Brazilian CLT progressive INSS, 6% Vale-Transporte, and IRRF estimates in cents."""
+    gross = gross_cents / 100.0
+    inss = 0.0
+    if include_inss and gross > 0:
+        # Tabela progressiva INSS Brasil (referência 2025/2026)
+        brackets = [
+            (1518.00, 0.075),
+            (2793.88, 0.09),
+            (4190.83, 0.12),
+            (8157.41, 0.14),
+        ]
+        prev = 0.0
+        for cap, rate in brackets:
+            if gross <= prev:
+                break
+            taxable = min(gross, cap) - prev
+            inss += taxable * rate
+            prev = cap
+    vt = (gross * 0.06) if (include_vt and gross > 0) else 0.0
+    irrf = 0.0
+    if include_irrf and gross > 3036.00:
+        # Compara dedução legal (INSS) vs desconto simplificado (R$ 607,20)
+        base = max(0.0, gross - max(inss, 607.20))
+        if base <= 2428.80:
+            irrf = 0.0
+        elif base <= 2826.65:
+            irrf = base * 0.075 - 182.16
+        elif base <= 3751.05:
+            irrf = base * 0.15 - 394.16
+        elif base <= 4664.68:
+            irrf = base * 0.225 - 675.49
+        else:
+            irrf = base * 0.275 - 908.73
+        irrf = max(0.0, irrf)
+
+    inss_c = round(inss * 100)
+    vt_c = round(vt * 100)
+    irrf_c = round(irrf * 100)
+    net_c = max(0, gross_cents - inss_c - vt_c - irrf_c)
+    return {"gross": gross_cents, "inss": inss_c, "vt": vt_c, "irrf": irrf_c, "net": net_c}
 
 
 def _extract_local_actions(
@@ -1273,6 +1330,7 @@ def _extract_local_actions(
     clauses = [c.strip() for c in re.split(r"[\n;]+|(?:\.\s+)", message) if c.strip()]
 
     detected_salary = 0
+    detected_salary_breakdown: dict[str, Any] | None = None
     detected_loans = []
     detected_bills = []
     debts_list = data.get("debts", [])
@@ -1586,41 +1644,148 @@ def _extract_local_actions(
             None
             if is_one_off_receipt
             else re.search(
-                r"(?:ganho|salario|salário|recebo|renda(?:\s+liquida|\s+líquida)?)\s*(?:de\s*)?(?:r\$\s*)?(\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?|\d+(?:[.,]\d{1,2})?)",
+                r"(?:ganho|sal[aá]rio|recebo|renda)(?:\s+(?:mensal|fixo|por\s+m[eê]s|de|no|na|em|cerca\s+de|aproximadamente|bruto|l[ií]quido|liquido|clt|total|um|uns)){0,4}\s*(?:r\$\s*)?(\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?|\d+(?:[.,]\d{1,2})?)(?:\s*(mil|k)\b)?",
                 clause,
                 flags=re.I,
             )
         )
         if sal_match:
-            cents = round(gemini_service._parse_brl_number(sal_match.group(1)) * 100)
+            raw_num = gemini_service._parse_brl_number(sal_match.group(1))
+            if sal_match.group(2):
+                raw_num *= 1000
+            cents = round(raw_num * 100)
             if cents >= 50000:
                 clause_handled_as_plan_or_debt = True
-                detected_salary = cents
-                day_m = re.search(r"\bdia\s+(\d{1,2})\b", clause, flags=re.I)
-                sal_day = min(28, max(1, int(day_m.group(1)))) if day_m else 5
-                first_date = date(today_dt.year, today_dt.month, sal_day).isoformat()
-                actions.append(
-                    ProposedAction(
-                        type="update_profile",
-                        label=f"Atualizar renda mensal no perfil para {_brl(cents)} (dia {sal_day})",
-                        payload={"monthly_net_income": cents, "salary_days": [sal_day], "notes": message[:600]},
+                # Inspect full message for gross/deductions & split paydays (e.g. "60% dia 5 e 40% dia 20", "INSS e transporte")
+                mentions_gross = "bruto" in norm
+                mentions_inss = "inss" in norm or (mentions_gross and any(w in norm for w in ("desconto", "abatimento", "imposto", "clt")))
+                mentions_vt = any(w in norm for w in ("transporte", "vale transporte", "vale-transporte", " vt ")) or norm.endswith(" vt")
+                mentions_irrf = any(w in norm for w in ("irrf", "imposto de renda")) or mentions_inss
+
+                if mentions_gross or mentions_inss or mentions_vt:
+                    clt = _estimate_clt_net_salary(
+                        cents,
+                        include_inss=mentions_inss or mentions_gross,
+                        include_vt=mentions_vt,
+                        include_irrf=mentions_irrf,
                     )
-                )
-                actions.append(
-                    ProposedAction(
-                        type="create_plan",
-                        label=f"Agendar salário mensal de {_brl(cents)} todo dia {sal_day} (12 meses)",
-                        payload={
-                            "description": "Salário mensal",
-                            "category": "Salário",
-                            "kind": "entrada",
-                            "day": first_date,
-                            "amount": cents,
-                            "months": 12,
-                            "estimated": True,
-                        },
+                    net_cents = clt["net"]
+                    deduction_total = clt["inss"] + clt["vt"] + clt["irrf"]
+                else:
+                    clt = {"gross": cents, "inss": 0, "vt": 0, "irrf": 0, "net": cents}
+                    net_cents = cents
+                    deduction_total = 0
+
+                detected_salary = net_cents
+
+                # Parse split percentage + day pairs across the full message: e.g. "60% dia 5 e 40% dia 20"
+                split_pairs = [
+                    (int(m.group(1)), min(28, max(1, int(m.group(2)))))
+                    for m in re.finditer(r"(\d{1,2})\s*%\s*(?:no\s+|todo\s+)?(?:dia\s+)?(\d{1,2})\b", norm)
+                    if 1 <= int(m.group(1)) <= 99 and 1 <= int(m.group(2)) <= 31
+                ]
+                # Fallback: "dia 5 (60%) e dia 20 (40%)"
+                if not split_pairs:
+                    split_pairs = [
+                        (int(m.group(2)), min(28, max(1, int(m.group(1)))))
+                        for m in re.finditer(r"\bdia\s+(\d{1,2})\s*(?:com|de|-|:|\()?\s*(\d{1,2})\s*%", norm)
+                        if 1 <= int(m.group(1)) <= 31 and 1 <= int(m.group(2)) <= 99
+                    ]
+
+                if len(split_pairs) >= 2 and 95 <= sum(p for p, _ in split_pairs[:2]) <= 105:
+                    pair_list = split_pairs[:2]
+                    salary_days = sorted({d for _, d in pair_list})
+                    # Brazilian CLT payroll: smaller share (e.g. 40% adiantamento) usually has no deductions;
+                    # larger share (e.g. 60% pagamento) absorbs INSS + VT + IRRF.
+                    sorted_by_pct = sorted(pair_list, key=lambda x: x[0])
+                    adv_pct, adv_day = sorted_by_pct[0]
+                    main_pct, main_day = sorted_by_pct[1]
+                    if deduction_total > 0 and adv_pct <= 45:
+                        adv_amount = round(cents * (adv_pct / 100.0))
+                        main_amount = max(0, net_cents - adv_amount)
+                        split_mode = "clt_adiantamento"
+                    else:
+                        adv_amount = round(net_cents * (adv_pct / 100.0))
+                        main_amount = max(0, net_cents - adv_amount)
+                        split_mode = "proporcional"
+
+                    parts_info = [
+                        {"label": f"Salário ({main_pct}% · líquido após descontos)" if deduction_total > 0 else f"Salário ({main_pct}%)", "day": main_day, "amount": main_amount, "pct": main_pct},
+                        {"label": f"Adiantamento salarial ({adv_pct}%)", "day": adv_day, "amount": adv_amount, "pct": adv_pct},
+                    ]
+                    parts_info.sort(key=lambda x: x["day"])
+
+                    detected_salary_breakdown = {
+                        **clt,
+                        "split": parts_info,
+                        "split_mode": split_mode,
+                        "variable_dates": any(w in norm for w in ("variar", "media", "aproxim", "por volta")),
+                    }
+
+                    actions.append(
+                        ProposedAction(
+                            type="update_profile",
+                            label=f"Atualizar renda líquida estimada no perfil para {_brl(net_cents)}/mês (dias {', '.join(str(d) for d in salary_days)})",
+                            payload={"monthly_net_income": net_cents, "salary_days": salary_days, "notes": message[:600]},
+                        )
                     )
-                )
+                    for part in parts_info:
+                        pdate = date(today_dt.year, today_dt.month, part["day"]).isoformat()
+                        actions.append(
+                            ProposedAction(
+                                type="create_plan",
+                                label=f"Agendar {part['label']} de {_brl(part['amount'])} todo dia {part['day']} (12 meses · estimado)",
+                                payload={
+                                    "description": part["label"],
+                                    "category": "Salário",
+                                    "kind": "entrada",
+                                    "day": pdate,
+                                    "amount": part["amount"],
+                                    "months": 12,
+                                    "estimated": True,
+                                },
+                            )
+                        )
+                    mem_summary = (
+                        f"Salário bruto {_brl(cents)}/mês (líquido est. {_brl(net_cents)} após "
+                        + (" + ".join(x for x in [f"INSS {_brl(clt['inss'])}" if clt["inss"] else "", f"VT {_brl(clt['vt'])}" if clt["vt"] else "", f"IRRF {_brl(clt['irrf'])}" if clt["irrf"] else ""] if x) or "sem descontos")
+                        + f"), dividido em {main_pct}% (~dia {main_day}) e {adv_pct}% (~dia {adv_day}), datas podem variar."
+                    )
+                    actions.append(
+                        ProposedAction(
+                            type="save_memory",
+                            label="Guardar regra do seu salário e descontos na memória da IA",
+                            payload={"text": mem_summary[:500], "category": "preferencia"},
+                        )
+                    )
+                else:
+                    # Single or multi-day without explicit percentage
+                    all_days = [min(28, max(1, int(m.group(1)))) for m in re.finditer(r"\bdia\s+(\d{1,2})\b", norm)]
+                    sal_day = all_days[0] if all_days else 5
+                    detected_salary_breakdown = {**clt, "split": [], "variable_dates": any(w in norm for w in ("variar", "media", "aproxim"))}
+                    first_date = date(today_dt.year, today_dt.month, sal_day).isoformat()
+                    actions.append(
+                        ProposedAction(
+                            type="update_profile",
+                            label=f"Atualizar renda líquida estimada no perfil para {_brl(net_cents)} (dia {sal_day})",
+                            payload={"monthly_net_income": net_cents, "salary_days": [sal_day], "notes": message[:600]},
+                        )
+                    )
+                    actions.append(
+                        ProposedAction(
+                            type="create_plan",
+                            label=f"Agendar salário mensal de {_brl(net_cents)} todo dia {sal_day} (12 meses · estimado)",
+                            payload={
+                                "description": "Salário mensal",
+                                "category": "Salário",
+                                "kind": "entrada",
+                                "day": first_date,
+                                "amount": net_cents,
+                                "months": 12,
+                                "estimated": True,
+                            },
+                        )
+                    )
 
         # 2. Detect new loans / debts
         if any(w in cnorm for w in ("emprestimo", "financiamento", "consignado", "divida", "parcela do banco")):
@@ -1818,7 +1983,25 @@ def _extract_local_actions(
     if actions:
         lines.append(f"Entendi tudo que você me contou! Preparei **{len(actions)} ação(ões) pronta(s)** abaixo para aplicar no seu financeiro com 1 clique:")
         if detected_salary:
-            lines.append(f"- **Salário identificado:** {_brl(detected_salary)}/mês")
+            if detected_salary_breakdown and (detected_salary_breakdown["inss"] or detected_salary_breakdown["vt"] or detected_salary_breakdown["split"]):
+                bd = detected_salary_breakdown
+                lines.append(f"- **Salário bruto:** {_brl(bd['gross'])}/mês")
+                ded_parts = []
+                if bd["inss"]:
+                    ded_parts.append(f"INSS progressivo ~{_brl(bd['inss'])}")
+                if bd["vt"]:
+                    ded_parts.append(f"Vale-Transporte (6%) ~{_brl(bd['vt'])}")
+                if bd["irrf"]:
+                    ded_parts.append(f"IRRF ~{_brl(bd['irrf'])}")
+                else:
+                    ded_parts.append("IRRF isento")
+                lines.append(f"- **Descontos CLT estimados:** {' · '.join(ded_parts)}")
+                lines.append(f"- **Salário líquido estimado:** **{_brl(bd['net'])}/mês**")
+                if bd["split"]:
+                    split_txt = " e ".join(f"**{_brl(p['amount'])}** (~dia {p['day']} · {p['pct']}%)" for p in bd["split"])
+                    lines.append(f"- **Previsão na Agenda (valores estimados):** {split_txt} — marcados como *estimado* para você ajustar o valor/dia exato quando cair na conta.")
+            else:
+                lines.append(f"- **Salário identificado:** {_brl(detected_salary)}/mês")
         if detected_loans:
             total_l = sum(b for _, b, _, _ in detected_loans)
             total_p = sum(p for _, _, _, p in detected_loans)
@@ -1991,6 +2174,13 @@ Tipos de ações suportados em `actions` (valores monetários SEMPRE em CENTAVOS
 - `update_profile`: atualizar perfil financeiro. payload = {{ "monthly_net_income", "salary_days": [5], "primary_focus" ("quitar_dividas"|"reserva"|"investir"|"equilibrado"), "strategy" ("avalanche"|"snowball"), "notes" }}
 - `save_memory`: salvar lembrança/evento/meta na memória permanente. payload = {{ "text", "category" ("meta"|"lembrete"|"preferencia"|"evento") }}
 
+Regra especial para folha salarial brasileira (CLT):
+- Quando o usuário informar salário BRUTO com descontos (INSS, Vale-Transporte 6%, IRRF) e/ou divisão em adiantamento/quinzena (ex.: 60% dia 5 e 40% dia 20), calcule o líquido estimado (INSS progressivo oficial + VT 6% quando citado), mostre a conta transparente na resposta, atualize `update_profile` com o líquido e `salary_days` (ex. [5, 20]), agende cada parcela em `create_plan` com `estimated: true` (já que valores/datas variam) e salve a regra em `save_memory`.
+
+IMPORTANTE sobre o formato de saída JSON:
+- Retorne `reply` (texto em português com markdown claro) e `actions` (lista de objetos com `type`, `label` e `payload_json`).
+- Em CADA item de `actions`, o campo `payload_json` deve ser uma STRING JSON válida representando o objeto `payload` daquela ação (ex.: `{{"monthly_net_income": 256659, "salary_days": [5, 20]}}` serializado em string).
+
 Se o usuário estiver apenas fazendo uma pergunta consultiva (sem alterações no dashboard), retorne `actions: []`.
 
 Contexto atual real do usuário:
@@ -2004,24 +2194,68 @@ Histórico recente:
 Mensagem atual do usuário:
 {payload.message}"""
 
-            response = gemini_service.client.models.generate_content(
-                model=gemini_service.GEMINI_MODEL,
-                contents=prompt,
-                config=gemini_service.types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    response_schema=_GeminiAssistantOutput,
-                    temperature=0.25,
-                ),
-            )
-            parsed = getattr(response, "parsed", None)
-            if parsed is None and getattr(response, "text", None):
-                parsed = _GeminiAssistantOutput.model_validate_json(response.text)
-            elif parsed is not None and not isinstance(parsed, _GeminiAssistantOutput):
-                parsed = _GeminiAssistantOutput.model_validate(parsed)
-            if parsed is not None:
-                reply_text = parsed.reply
-                actions_json = [a.model_dump(mode="json") for a in parsed.actions]
-                source = "gemini"
+            def _decode_raw_output(raw_obj: _GeminiAssistantRawOutput) -> tuple[str, list[dict]]:
+                decoded_actions: list[dict] = []
+                for ra in raw_obj.actions:
+                    try:
+                        pdict = json.loads(ra.payload_json) if isinstance(ra.payload_json, str) else (ra.payload_json or {})
+                        if not isinstance(pdict, dict):
+                            pdict = {}
+                    except Exception:
+                        pdict = {}
+                    pa = ProposedAction(type=ra.type, label=ra.label, payload=pdict)
+                    decoded_actions.append(pa.model_dump(mode="json"))
+                return raw_obj.reply, decoded_actions
+
+            try:
+                response = gemini_service.client.models.generate_content(
+                    model=gemini_service.GEMINI_MODEL,
+                    contents=prompt,
+                    config=gemini_service.types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        response_schema=_GeminiAssistantRawOutput,
+                        temperature=0.25,
+                    ),
+                )
+                parsed_raw = getattr(response, "parsed", None)
+                if parsed_raw is None and getattr(response, "text", None):
+                    parsed_raw = _GeminiAssistantRawOutput.model_validate_json(response.text)
+                elif parsed_raw is not None and not isinstance(parsed_raw, _GeminiAssistantRawOutput):
+                    parsed_raw = _GeminiAssistantRawOutput.model_validate(parsed_raw)
+                if parsed_raw is not None:
+                    reply_text, actions_json = _decode_raw_output(parsed_raw)
+                    source = "gemini"
+            except Exception as schema_err:
+                logger.warning("Gemini schema call falhou (%s); tentando JSON livre.", type(schema_err).__name__)
+                response = gemini_service.client.models.generate_content(
+                    model=gemini_service.GEMINI_MODEL,
+                    contents=prompt + '\n\nResponda APENAS com um JSON válido: {"reply": "...", "actions": [{"type": "...", "label": "...", "payload": {...}}]}.',
+                    config=gemini_service.types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        temperature=0.25,
+                    ),
+                )
+                raw_text = (getattr(response, "text", None) or "").strip()
+                if raw_text:
+                    data_obj = json.loads(raw_text)
+                    reply_text = str(data_obj.get("reply") or "").strip()
+                    for item in data_obj.get("actions") or []:
+                        if not isinstance(item, dict):
+                            continue
+                        pdict = item.get("payload")
+                        if pdict is None and isinstance(item.get("payload_json"), str):
+                            try:
+                                pdict = json.loads(item["payload_json"])
+                            except Exception:
+                                pdict = {}
+                        pa = ProposedAction(
+                            type=item["type"],
+                            label=str(item.get("label") or item["type"])[:220],
+                            payload=pdict if isinstance(pdict, dict) else {},
+                        )
+                        actions_json.append(pa.model_dump(mode="json"))
+                    if reply_text:
+                        source = "gemini"
         except Exception:
             logger.exception("Falha na Assistente IA Gemini; usando motor local.")
 
