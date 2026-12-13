@@ -1,9 +1,11 @@
 <script lang="ts">
   import { browser } from '$app/environment';
   import { currencyInput } from '$lib/currencyInput';
+  import { lightDismiss } from '$lib/lightDismiss';
   import { financeToday, closedUnpaidInvoices, invoiceReminder } from '$lib/invoiceAlerts';
   import Accounts from '$lib/Accounts.svelte';
   import Analytics from '$lib/Analytics.svelte';
+  import Assistant from '$lib/Assistant.svelte';
   import Cards from '$lib/Cards.svelte';
   import Planning from '$lib/Planning.svelte';
   import Wealth from '$lib/Wealth.svelte';
@@ -62,10 +64,11 @@
   import { computeRunway } from '$lib/analytics';
   import { exportJsonBackup, exportStatementCsv, exportStatementPdf } from '$lib/financeExport';
 
-  const sections = ['Visão geral', 'Análises', 'Movimentações', 'Contas', 'Cartões', 'Patrimônio', 'Planejamento'] as const;
+  const sections = ['Visão geral', '✨ Assistente IA', 'Análises', 'Movimentações', 'Contas', 'Cartões', 'Patrimônio', 'Planejamento'] as const;
   let section: (typeof sections)[number] = 'Visão geral';
   let planningTab: 'Agenda' | 'Limites' | 'Metas' | 'Regras' | 'Conciliação' = 'Agenda';
   let analyticsTab: 'Sankey' | 'Projeção' | 'DRE' | 'Assinaturas' | 'IRPF' | 'Copiloto' = 'Sankey';
+  let wealthTab: 'Investimentos' | 'Dívidas' | 'FIRE' | 'Sazonais' | 'Conexões' = 'Dívidas';
 
   let accounts: BankAccount[] = [], entries: LedgerEntry[] = [];
   let cards: CreditCard[] = [], purchases: CardPurchase[] = [], invoices: CardInvoice[] = [];
@@ -1034,9 +1037,22 @@
         <div class="quick-actions">
           <button type="button" data-flow="expense" on:click={() => quickEntry('variável')}><span>↗</span> Registrar gasto</button>
           <button type="button" data-flow="income" on:click={() => quickEntry('entrada')}><span>↙</span> Registrar entrada</button>
-          <button type="button" on:click={() => { analyticsTab = 'Sankey'; void navigate('Análises'); }}><span>⇶</span> Ver Sankey & DRE</button>
-          <button type="button" on:click={() => { analyticsTab = 'Copiloto'; void navigate('Análises'); }}><span>✨</span> Copiloto IA</button>
+          <button type="button" on:click={() => { wealthTab = 'Dívidas'; void navigate('Patrimônio'); }}><span>🏦</span> Empréstimos</button>
+          <button type="button" on:click={() => void navigate('✨ Assistente IA')}><span>✨</span> Assistente IA</button>
         </div>
+
+        {#if position.debtsTotal > 0}
+          <section class="bridge-banner" style="border-left-color:var(--finance-expense-chart)">
+            <div>
+              <b>Empréstimos ativos: {money(position.debtsTotal, $hideValues)}</b>
+              <small>A Assistente IA montou sua estratégia de quitação com economia de juros e distribuição do salário.</small>
+            </div>
+            <div class="actions">
+              <button type="button" on:click={() => { wealthTab = 'Dívidas'; void navigate('Patrimônio'); }}>Ver empréstimos</button>
+              <button type="button" class="primary" on:click={() => void navigate('✨ Assistente IA')}>✨ Ver plano da IA →</button>
+            </div>
+          </section>
+        {/if}
 
         <div class="analysis-grid">
           <section class="panel">
@@ -1167,6 +1183,17 @@
         </div>
       {/if}
 
+      {#if section === '✨ Assistente IA'}
+        <Assistant
+          {load}
+          goTo={(targetSection, subtab) => {
+            if (targetSection === 'Patrimônio' && subtab === 'Dívidas') wealthTab = 'Dívidas';
+            if (targetSection === 'Planejamento') planningTab = 'Agenda';
+            void navigate(targetSection as (typeof sections)[number]);
+          }}
+        />
+      {/if}
+
       {#if section === 'Análises'}
         <Analytics
           {accounts}
@@ -1198,6 +1225,8 @@
           avgMonthlyBurn={runwayInfo.avgMonthlyBurn}
           {today}
           {load}
+          initialTab={wealthTab}
+          openAssistant={() => void navigate('✨ Assistente IA')}
         />
       {/if}
 
@@ -1442,39 +1471,42 @@
   </div>
 </div>
 
-<dialog bind:this={dialog} class:wide={form === 'entry' || form === 'transfer' || form === 'account' || form === 'edit'} aria-labelledby="dialog-title" on:cancel={(event) => { if (busy) event.preventDefault(); }}>
+<dialog bind:this={dialog} use:lightDismiss={busy} class:wide={form === 'entry' || form === 'transfer' || form === 'account' || form === 'edit'} aria-labelledby="dialog-title" on:cancel={(event) => { if (busy) event.preventDefault(); }}>
   <form on:submit|preventDefault={save}>
-    <div class="dialog-head">
-      <h2 id="dialog-title">
-        {form === 'delete_entry'
-          ? 'Excluir lançamento'
-          : editing
-            ? 'Editar lançamento'
-            : {
-                account: 'Nova conta',
-                entry: 'Novo lançamento',
-                transfer: 'Transferir entre contas',
-                edit: 'Editar conta',
-                clear: 'Limpar extrato',
-                delete: 'Excluir conta',
-              }[form]}
-      </h2>
-      {#if form === 'entry'}
-        <div class="kind-pills" role="group" aria-label="Tipo do lançamento">
-          {#each Object.entries(labels).filter(([key]) => key !== 'transferência' && !(editing && (editing.kind === 'fixo' || editing.kind === 'variável') && key === 'entrada')) as [key, label]}
-            <button
-              type="button"
-              class="kind-pill"
-              class:is-income={key === 'entrada'}
-              class:is-expense={key !== 'entrada'}
-              aria-pressed={kind === key}
-              on:click={() => { kind = key as LedgerEntry['kind']; if (key === 'entrada') paymentMethod = 'debit'; }}
-            >
-              {key === 'entrada' ? '↙ ' : key === 'fixo' ? '◷ ' : '↗ '}{label}
-            </button>
-          {/each}
-        </div>
-      {/if}
+    <div class="dialog-head dialog-header">
+      <div class="dialog-header-main">
+        <h2 id="dialog-title">
+          {form === 'delete_entry'
+            ? 'Excluir lançamento'
+            : editing
+              ? 'Editar lançamento'
+              : {
+                  account: 'Nova conta',
+                  entry: 'Novo lançamento',
+                  transfer: 'Transferir entre contas',
+                  edit: 'Editar conta',
+                  clear: 'Limpar extrato',
+                  delete: 'Excluir conta',
+                }[form]}
+        </h2>
+        {#if form === 'entry'}
+          <div class="kind-pills" role="group" aria-label="Tipo do lançamento">
+            {#each Object.entries(labels).filter(([key]) => key !== 'transferência' && !(editing && (editing.kind === 'fixo' || editing.kind === 'variável') && key === 'entrada')) as [key, label]}
+              <button
+                type="button"
+                class="kind-pill"
+                class:is-income={key === 'entrada'}
+                class:is-expense={key !== 'entrada'}
+                aria-pressed={kind === key}
+                on:click={() => { kind = key as LedgerEntry['kind']; if (key === 'entrada') paymentMethod = 'debit'; }}
+              >
+                {key === 'entrada' ? '↙ ' : key === 'fixo' ? '◷ ' : '↗ '}{label}
+              </button>
+            {/each}
+          </div>
+        {/if}
+      </div>
+      <button type="button" class="dialog-close" aria-label="Fechar" title="Fechar" disabled={busy} on:click={() => dialog.close()}>&times;</button>
     </div>
     <fieldset disabled={busy}>
       {#if form === 'delete_entry' && deletingEntry}
@@ -1791,7 +1823,7 @@
   .two-col { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .7rem; }
   .two-col-wide { display: grid; grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr); gap: .7rem; }
   .three-col { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .7rem; }
-  .dialog-head { display: flex; align-items: center; justify-content: space-between; gap: .75rem; flex-wrap: wrap; }
+  .dialog-head { display: flex; align-items: flex-start; justify-content: space-between; gap: .75rem; flex-wrap: nowrap; }
   .kind-pills { display: inline-flex; gap: .3rem; background: var(--soft); padding: .22rem; border-radius: 10px; border: 1px solid var(--line); }
   .kind-pill { border: 0; background: transparent; padding: .35rem .7rem; font-size: .78rem; border-radius: 7px; color: var(--muted); }
   .kind-pill[aria-pressed=true].is-income { background: var(--finance-income-soft); color: var(--finance-income); }

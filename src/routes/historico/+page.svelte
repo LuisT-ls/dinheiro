@@ -15,6 +15,7 @@
     type QuoteStatus,
   } from '$lib/api';
   import { financeToday } from '$lib/invoiceAlerts';
+  import { lightDismiss } from '$lib/lightDismiss';
   import { gerarOrcamentoPDF } from '$lib/pdfGenerator';
   import Seo from '$lib/Seo.svelte';
 
@@ -407,9 +408,11 @@
   {#if toast}<div class="fixed bottom-5 left-1/2 z-50 flex -translate-x-1/2 items-center gap-2 rounded-xl bg-slate-950 px-4 py-3 text-sm font-semibold text-white shadow-xl"><span class="grid h-5 w-5 place-items-center rounded-full bg-emerald-400 text-[11px] text-slate-950">✓</span>{toast}</div>{/if}
 
   {#if quotePendingDeletion}
-    <div class="fixed inset-0 z-[60] flex items-center justify-center bg-slate-950/60 px-4 py-6 backdrop-blur-sm" role="presentation">
-      <div class="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-5 shadow-2xl sm:p-6" role="dialog" aria-modal="true" aria-labelledby="delete-dialog-title" aria-describedby="delete-dialog-description">
-        <div class="flex items-start gap-3">
+    <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
+    <div class="fixed inset-0 z-[60] flex items-center justify-center bg-slate-950/60 px-4 py-6 backdrop-blur-sm" role="presentation" on:click={(e) => { if (e.target === e.currentTarget) closeDeleteDialog(); }}>
+      <div class="relative w-full max-w-md rounded-2xl border border-slate-200 bg-white p-5 shadow-2xl sm:p-6" role="dialog" aria-modal="true" aria-labelledby="delete-dialog-title" aria-describedby="delete-dialog-description">
+        <button type="button" class="absolute right-3.5 top-3.5 grid h-8 w-8 place-items-center rounded-full text-xl leading-none text-slate-400 transition hover:bg-slate-100 hover:text-slate-700" aria-label="Fechar" title="Fechar" on:click={closeDeleteDialog}>&times;</button>
+        <div class="flex items-start gap-3 pr-7">
           <span class="grid h-11 w-11 shrink-0 place-items-center rounded-xl bg-rose-100 text-xl text-rose-600" aria-hidden="true">!</span>
           <div class="min-w-0">
             <h2 id="delete-dialog-title" class="text-lg font-extrabold tracking-tight text-slate-950">Excluir este orçamento?</h2>
@@ -600,9 +603,12 @@
   </section>
 </div>
 
-<dialog bind:this={financeDialog} class="finance-bridge-dialog" aria-labelledby="bridge-dialog-title" on:cancel={(e) => { if (financeBusy) e.preventDefault(); }}>
+<dialog bind:this={financeDialog} use:lightDismiss={financeBusy} class="finance-bridge-dialog" aria-labelledby="bridge-dialog-title" on:cancel={(e) => { if (financeBusy) e.preventDefault(); }}>
   <form on:submit|preventDefault={submitFinanceBridge} class="space-y-4">
-    <h2 id="bridge-dialog-title" class="text-lg font-extrabold text-slate-950">Enviar orçamento ao Financeiro</h2>
+    <div class="dialog-header">
+      <h2 id="bridge-dialog-title" class="text-lg font-extrabold text-slate-950">Enviar orçamento ao Financeiro</h2>
+      <button type="button" class="dialog-close" aria-label="Fechar" title="Fechar" disabled={financeBusy} on:click={() => financeDialog.close()}>&times;</button>
+    </div>
     {#if quoteForFinance}
       <div class="rounded-xl border border-slate-200 bg-slate-50 p-3 text-sm">
         <p class="font-bold text-slate-800">{quoteForFinance.cliente.nome} · {shortId(quoteForFinance.id)}</p>
@@ -648,7 +654,7 @@
   </form>
 </dialog>
 
-<style>
+<style lang="postcss">
   .filter-pill {
     @apply inline-flex shrink-0 items-center gap-2 rounded-lg px-3 py-2 text-xs font-bold text-slate-500 transition hover:bg-slate-100 hover:text-slate-800;
   }

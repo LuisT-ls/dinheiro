@@ -1,5 +1,6 @@
 <script lang="ts">
   import { currencyInput } from '$lib/currencyInput';
+  import { lightDismiss } from './lightDismiss';
   import { tick } from 'svelte';
   import {
     financeAction,
@@ -728,23 +729,26 @@
   {/if}
 </section>
 
-<dialog bind:this={dialog} class:wide={mode === 'plan' || mode === 'goal' || mode === 'rule' || mode === 'import'} on:cancel={(e) => { if (busy) e.preventDefault(); }} aria-labelledby="planning-title">
+<dialog bind:this={dialog} use:lightDismiss={busy} class:wide={mode === 'plan' || mode === 'goal' || mode === 'rule' || mode === 'import'} on:cancel={(e) => { if (busy) e.preventDefault(); }} aria-labelledby="planning-title">
   <form on:submit|preventDefault={submit}>
-    <h2 id="planning-title">
-      {mode === 'plan' && twoReceipts
-        ? 'Planejar salário'
-        : {
-            plan: key ? 'Editar agendamento' : 'Agendar movimentação',
-            delete_plan: 'Cancelar agendamento',
-            settle: kind === 'entrada' ? 'Confirmar recebimento' : 'Registrar baixa',
-            unsettle: 'Estornar baixa',
-            budget: 'Limite mensal por categoria',
-            goal: editingGoal ? 'Editar meta' : 'Nova meta financeira',
-            contribute: editingGoal ? `Movimentar · ${editingGoal.name}` : 'Aportar na meta',
-            rule: editingRule ? 'Editar regra automática' : 'Nova regra de categorização',
-            import: importTarget === 'card' ? 'Importar fatura de cartão' : 'Importar extrato bancário',
-          }[mode]}
-    </h2>
+    <div class="dialog-header">
+      <h2 id="planning-title">
+        {mode === 'plan' && twoReceipts
+          ? 'Planejar salário'
+          : {
+              plan: key ? 'Editar agendamento' : 'Agendar movimentação',
+              delete_plan: 'Cancelar agendamento',
+              settle: kind === 'entrada' ? 'Confirmar recebimento' : 'Registrar baixa',
+              unsettle: 'Estornar baixa',
+              budget: 'Limite mensal por categoria',
+              goal: editingGoal ? 'Editar meta' : 'Nova meta financeira',
+              contribute: editingGoal ? `Movimentar · ${editingGoal.name}` : 'Aportar na meta',
+              rule: editingRule ? 'Editar regra automática' : 'Nova regra de categorização',
+              import: importTarget === 'card' ? 'Importar fatura de cartão' : 'Importar extrato bancário',
+            }[mode]}
+      </h2>
+      <button type="button" class="dialog-close" aria-label="Fechar" title="Fechar" disabled={busy} on:click={() => dialog.close()}>&times;</button>
+    </div>
     <fieldset disabled={busy}>
       {#if mode === 'delete_plan'}
         <p>Cancelar <strong>{description}</strong> ({day.split('-').reverse().join('/')})?</p>

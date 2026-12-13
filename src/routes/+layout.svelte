@@ -133,7 +133,7 @@
   <div class="flex min-h-screen items-center justify-center bg-slate-50 text-sm text-slate-500"><span class="animate-pulse">Carregando workspace…</span></div>
 {/if}
 
-<style>
+<style lang="postcss">
   :global(.nav-active) {
     background: white;
     color: #3730a3;

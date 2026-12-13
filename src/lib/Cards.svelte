@@ -11,6 +11,7 @@
   } from './api';
   import { buildCardCommitments, hideValues, money, parseTagsInput } from './finance';
   import { currencyInput } from './currencyInput';
+  import { lightDismiss } from './lightDismiss';
 
   export let cards: CreditCard[], purchases: CardPurchase[], invoices: CardInvoice[], accounts: BankAccount[];
   export let selectedAccount = '';
@@ -287,20 +288,23 @@
   {/if}
 </section>
 
-<dialog bind:this={dialog} class:wide={mode === 'purchase' || mode === 'card' || mode === 'edit_card'} aria-labelledby="credit-title" on:cancel={(e) => { if (busy) e.preventDefault(); }}>
+<dialog bind:this={dialog} use:lightDismiss={busy} class:wide={mode === 'purchase' || mode === 'card' || mode === 'edit_card'} aria-labelledby="credit-title" on:cancel={(e) => { if (busy) e.preventDefault(); }}>
   <form on:submit|preventDefault={save}>
-    <h2 id="credit-title">
-      {{
-        card: 'Novo cartão',
-        edit_card: 'Editar cartão',
-        delete_card: 'Excluir cartão',
-        purchase: 'Registrar compra',
-        delete_purchase: 'Excluir compra no cartão',
-        link: 'Conta vinculada',
-        pay: 'Registrar pagamento da fatura',
-        unpay: 'Estornar pagamento da fatura',
-      }[mode]}
-    </h2>
+    <div class="dialog-header">
+      <h2 id="credit-title">
+        {{
+          card: 'Novo cartão',
+          edit_card: 'Editar cartão',
+          delete_card: 'Excluir cartão',
+          purchase: 'Registrar compra',
+          delete_purchase: 'Excluir compra no cartão',
+          link: 'Conta vinculada',
+          pay: 'Registrar pagamento da fatura',
+          unpay: 'Estornar pagamento da fatura',
+        }[mode]}
+      </h2>
+      <button type="button" class="dialog-close" aria-label="Fechar" title="Fechar" disabled={busy} on:click={() => dialog.close()}>&times;</button>
+    </div>
     <fieldset disabled={busy}>
       {#if mode === 'delete_card' && card}
         <p>Excluir <strong>{card.name}</strong>?</p>

@@ -163,22 +163,32 @@ def record_dividend(identifier: str, div: DividendRecord):
     return atomic(local_enabled(), apply)
 
 
-# ---- Debts & Loans (Snowball / Avalanche) ----
+# ---- Debts & Loans (Empréstimos, Financiamentos, Snowball / Avalanche) ----
+
+LoanType = Literal["pessoal", "consignado", "financiamento", "cartao", "familiar", "outro"]
+
 
 class Debt(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
     name: str = Field(min_length=1, max_length=100)
+    loan_type: LoanType = "pessoal"
     balance: int = Field(strict=True, ge=0, le=99999999999)
+    original_amount: int | None = Field(default=None, strict=True, gt=0, le=99999999999)
     interest_rate_monthly: float = Field(ge=0, le=100)
     min_payment: int = Field(strict=True, gt=0, le=99999999999)
+    total_installments: int | None = Field(default=None, ge=1, le=480)
+    paid_installments: int = Field(default=0, ge=0, le=480)
     due_day: int | None = Field(default=None, ge=1, le=31)
     creditor: str | None = Field(default=None, max_length=80)
     notes: str | None = Field(default=None, max_length=400)
+    schedule_in_agenda: bool = False
+    account: str | None = Field(default=None, pattern=r"^[A-Za-z0-9]{20}$")
 
 
 class DebtPayment(BaseModel):
     amount: int = Field(strict=True, gt=0, le=99999999999)
     day: date
+    payment_kind: Literal["installment", "extra"] = "installment"
     account: str | None = Field(default=None, pattern=r"^[A-Za-z0-9]{20}$")
     record_entry: bool = False
 
@@ -188,7 +198,39 @@ def create_debt(debt: Debt):
     key = token_hex(10)
 
     def save_debt(read, write):
-        data = debt.model_dump(mode="json", exclude_none=True)
+        from .finance import Plan, installments as build_installments
+
+        data = debt.model_dump(mode="json", exclude={"schedule_in_agenda", "account"}, exclude_none=True)
+        if not data.get("original_amount"):
+            data["original_amount"] = max(debt.balance, debt.min_payment)
+        if debt.schedule_in_agenda and debt.balance > 0:
+            if debt.account:
+                require_account(read, debt.account)
+            today_dt = datetime.now(ZoneInfo("America/Bahia")).date()
+            due_d = min(debt.due_day or today_dt.day, 28)
+            first_day = date(today_dt.year, today_dt.month, due_d)
+            if first_day < today_dt:
+                ny, nm = divmod(today_dt.year * 12 + today_dt.month, 12)
+                first_day = date(ny, nm + 1, due_d)
+            remaining_months = (
+                max(1, debt.total_installments - debt.paid_installments)
+                if debt.total_installments
+                else min(60, max(1, (debt.balance + debt.min_payment - 1) // debt.min_payment))
+            )
+            plan_key = token_hex(10)
+            plan = Plan(
+                description=f"Parcela · {debt.name}",
+                category="Empréstimos",
+                kind="fixo",
+                day=first_day,
+                amount=debt.min_payment,
+                months=min(120, remaining_months),
+                method="debit",
+                account=debt.account,
+                tags=["emprestimo"],
+            )
+            write("plans", plan_key, {"rows": build_installments(plan, plan.months)})
+            data["plan_id"] = plan_key
         write("debts", key, data)
         return {**data, "id": key}
 
@@ -198,9 +240,12 @@ def create_debt(debt: Debt):
 @router.put("/debts/{identifier}")
 def update_debt(identifier: str, debt: Debt):
     def save_debt(read, write):
-        if read("debts", identifier) is None:
-            raise HTTPException(404, "Dívida não encontrada.")
-        data = debt.model_dump(mode="json", exclude_none=True)
+        existing = read("debts", identifier)
+        if existing is None:
+            raise HTTPException(404, "Empréstimo não encontrado.")
+        data = debt.model_dump(mode="json", exclude={"schedule_in_agenda", "account"}, exclude_none=True)
+        if existing.get("plan_id"):
+            data["plan_id"] = existing["plan_id"]
         write("debts", identifier, data)
         return {**data, "id": identifier}
 
@@ -211,7 +256,7 @@ def update_debt(identifier: str, debt: Debt):
 def delete_debt(identifier: str):
     def remove(read, write):
         if read("debts", identifier) is None:
-            raise HTTPException(404, "Dívida não encontrada.")
+            raise HTTPException(404, "Empréstimo não encontrado.")
         write("debts", identifier, None)
 
     atomic(local_enabled(), remove)
@@ -223,21 +268,27 @@ def pay_debt(identifier: str, payment: DebtPayment):
     def apply(read, write):
         existing = read("debts", identifier)
         if existing is None:
-            raise HTTPException(404, "Dívida não encontrada.")
+            raise HTTPException(404, "Empréstimo não encontrado.")
         if payment.record_entry and payment.account:
             require_account(read, payment.account)
         next_balance = max(0, int(existing.get("balance", 0)) - payment.amount)
-        updated = {**existing, "balance": next_balance}
+        next_paid = int(existing.get("paid_installments", 0))
+        if payment.payment_kind == "installment":
+            next_paid += 1
+            if existing.get("total_installments"):
+                next_paid = min(next_paid, int(existing["total_installments"]))
+        updated = {**existing, "balance": next_balance, "paid_installments": next_paid}
         write("debts", identifier, updated)
         if payment.record_entry and payment.account:
+            prefix = "Amortização extra · " if payment.payment_kind == "extra" else "Parcela empréstimo · "
             write("entries", token_hex(10), {
                 "account": payment.account,
-                "category": "Dívidas",
+                "category": "Empréstimos",
                 "day": payment.day.isoformat(),
-                "description": f"Amortização · {existing['name']}",
-                "kind": "fixo",
+                "description": f"{prefix}{existing['name']}",
+                "kind": "fixo" if payment.payment_kind == "installment" else "variável",
                 "amount": payment.amount,
-                "tags": ["divida"],
+                "tags": ["emprestimo", "amortizacao"] if payment.payment_kind == "extra" else ["emprestimo"],
             })
         return {**updated, "id": identifier}
 

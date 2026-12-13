@@ -345,15 +345,100 @@ export interface Investment {
   dividends?: InvestmentDividend[];
 }
 
+export type LoanType = 'pessoal' | 'consignado' | 'financiamento' | 'cartao' | 'familiar' | 'outro';
+
 export interface DebtItem {
   id: string;
   name: string;
+  loan_type?: LoanType;
   balance: number;
+  original_amount?: number;
   interest_rate_monthly: number;
   min_payment: number;
+  total_installments?: number;
+  paid_installments?: number;
   due_day?: number;
   creditor?: string;
   notes?: string;
+  plan_id?: string;
+}
+
+export interface AssistantProfile {
+  monthly_net_income: number;
+  salary_days: number[];
+  primary_focus: 'quitar_dividas' | 'reserva' | 'investir' | 'equilibrado';
+  risk_profile: 'conservador' | 'moderado' | 'arrojado';
+  strategy: 'avalanche' | 'snowball';
+  notes?: string;
+}
+
+export interface ProposedAction {
+  id: string;
+  type:
+    | 'create_debt'
+    | 'create_plan'
+    | 'create_entry'
+    | 'create_goal'
+    | 'set_budget'
+    | 'create_investment'
+    | 'create_sinking_fund'
+    | 'update_profile';
+  label: string;
+  payload: Record<string, unknown>;
+}
+
+export interface MasterPlan {
+  today: string;
+  month: string;
+  profile: AssistantProfile;
+  health: {
+    score: number;
+    grade: string;
+    runway_months: number;
+    debt_to_income_pct: number;
+    savings_rate_pct: number;
+    overdue_count: number;
+    breakdown: { reserve: number; debt: number; savings: number; punctuality: number };
+  };
+  snapshot: {
+    expected_income: number;
+    fixed_bills: number;
+    actual_var_month: number;
+    total_debt: number;
+    total_debt_min: number;
+    liquid: number;
+    reserves: number;
+    invested: number;
+    open_invoices: number;
+    net_worth: number;
+    active_loans_count: number;
+  };
+  loan_plan: {
+    strategy: 'avalanche' | 'snowball';
+    recommended_extra_monthly: number;
+    priority_loan: {
+      id: string;
+      name: string;
+      balance: number;
+      interest_rate_monthly: number;
+      interest_rate_annual: number;
+      min_payment: number;
+      recommended_total_payment: number;
+    } | null;
+    baseline_months: number;
+    baseline_interest: number;
+    ai_months: number;
+    ai_interest: number;
+    months_saved: number;
+    interest_saved: number;
+    debt_free_label: string | null;
+    avalanche_interest: number;
+    snowball_interest: number;
+    order: { id: string; name: string; month: number; rate: number }[];
+    verdict: string;
+  };
+  salary_allocation: { label: string; amount: number; kind: string }[];
+  checklist: { priority: 'high' | 'medium' | 'low'; title: string; detail: string; target: string }[];
 }
 
 export interface SinkingFund {
@@ -448,6 +533,19 @@ export const parseReceiptOcr = (payload: { mime_type: string; data_base64: strin
   request<ReceiptExtraction>('/finance/ai/parse-receipt', {
     method: 'POST',
     body: JSON.stringify(payload),
+  });
+export const getMasterPlan = () => request<MasterPlan>('/finance/ai/plan');
+export const saveAssistantProfile = (profile: AssistantProfile) =>
+  request<AssistantProfile>('/finance/ai/profile', { method: 'PUT', body: JSON.stringify(profile) });
+export const sendAssistantMessage = (message: string, history: { role: 'user' | 'assistant'; text: string }[] = []) =>
+  request<{ reply: string; actions: ProposedAction[]; source: 'gemini' | 'local' }>('/finance/ai/assistant', {
+    method: 'POST',
+    body: JSON.stringify({ message, history }),
+  });
+export const applyAssistantActions = (actions: ProposedAction[]) =>
+  request<{ applied: number; results: unknown[] }>('/finance/ai/apply-actions', {
+    method: 'POST',
+    body: JSON.stringify({ actions }),
   });
 export const addAccount = (account: Omit<BankAccount, 'id'>) =>
   request<BankAccount>('/finance/accounts', { method: 'POST', body: JSON.stringify(account) });

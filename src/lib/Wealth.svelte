@@ -11,6 +11,7 @@
     type DebtItem,
     type FxRatesResponse,
     type Investment,
+    type LoanType,
     type OpenFinanceStatus,
     type SinkingFund,
   } from './api';
@@ -18,21 +19,33 @@
   import { assetClassLabels, DEFAULT_FX_RATES, hideValues, money, toBrlCents } from './finance';
   import { exportJsonBackup } from './financeExport';
   import { currencyInput } from './currencyInput';
+  import { lightDismiss } from './lightDismiss';
 
   export let accounts: BankAccount[], investments: Investment[] = [], debts: DebtItem[] = [], sinkingFunds: SinkingFund[] = [];
   export let fx: FxRatesResponse | null = null;
   export let netWorth: number, avgMonthlyBurn: number, today: string;
   export let load: () => Promise<void>;
+  export let initialTab: 'Investimentos' | 'Dívidas' | 'FIRE' | 'Sazonais' | 'Conexões' = 'Investimentos';
+  export let openAssistant: (() => void) | undefined = undefined;
 
   type WealthTab = 'Investimentos' | 'Dívidas' | 'FIRE' | 'Sazonais' | 'Conexões';
   const tabs: { id: WealthTab; label: string }[] = [
+    { id: 'Dívidas', label: 'Empréstimos & Dívidas' },
     { id: 'Investimentos', label: 'Investimentos' },
-    { id: 'Dívidas', label: 'Dívidas (Snowball/Avalanche)' },
     { id: 'FIRE', label: 'Simulador FIRE' },
     { id: 'Sazonais', label: 'Despesas Sazonais' },
     { id: 'Conexões', label: 'Open Finance & Backup' },
   ];
-  let tab: WealthTab = 'Investimentos';
+  const loanTypeLabels: Record<LoanType, string> = {
+    pessoal: 'Empréstimo pessoal',
+    consignado: 'Consignado',
+    financiamento: 'Financiamento',
+    cartao: 'Parcelamento de cartão',
+    familiar: 'Empréstimo familiar',
+    outro: 'Outro',
+  };
+  let tab: WealthTab = initialTab;
+  $: if (initialTab) tab = initialTab;
   let notice = '', error = '', busy = false;
 
   $: fxRates = fx?.rates ?? DEFAULT_FX_RATES;
@@ -179,8 +192,10 @@
   let divDay = today, divAmount: number | undefined, divKind: 'dividendo' | 'jcp' | 'rendimento' | 'aluguel' = 'rendimento', divAccount = '', divRecordEntry = true;
 
   let editingDebt: DebtItem | undefined;
-  let debtName = '', debtBalance: number | undefined, debtRate = 1.5, debtMin: number | undefined, debtDue: number | undefined = 10, debtCreditor = '', debtNotes = '';
-  let debtPayAmount: number | undefined, debtPayDay = today, debtPayAccount = '', debtPayRecord = true;
+  let debtName = '', debtType: LoanType = 'pessoal', debtBalance: number | undefined, debtOriginal: number | undefined;
+  let debtRate = 2.5, debtMin: number | undefined, debtTotalInst: number | undefined, debtPaidInst = 0;
+  let debtDue: number | undefined = 10, debtCreditor = '', debtNotes = '', debtSchedule = true, debtAccount = '';
+  let debtPayAmount: number | undefined, debtPayDay = today, debtPayKind: 'installment' | 'extra' = 'installment', debtPayAccount = '', debtPayRecord = true;
 
   let editingSinking: SinkingFund | undefined;
   let sfName = '', sfTarget: number | undefined, sfSaved: number | undefined = 0, sfDue = '', sfRecurrence: 'annual' | 'semiannual' | 'once' = 'annual', sfCategory = 'Sazonais', sfNotes = '';
@@ -213,16 +228,23 @@
     } else if (next === 'debt') {
       editingDebt = target?.debt;
       debtName = editingDebt?.name || '';
+      debtType = editingDebt?.loan_type || 'pessoal';
       debtBalance = editingDebt ? editingDebt.balance / 100 : undefined;
-      debtRate = editingDebt?.interest_rate_monthly ?? 1.5;
+      debtOriginal = editingDebt?.original_amount ? editingDebt.original_amount / 100 : undefined;
+      debtRate = editingDebt?.interest_rate_monthly ?? 2.5;
       debtMin = editingDebt ? editingDebt.min_payment / 100 : undefined;
+      debtTotalInst = editingDebt?.total_installments;
+      debtPaidInst = editingDebt?.paid_installments ?? 0;
       debtDue = editingDebt?.due_day ?? 10;
       debtCreditor = editingDebt?.creditor || '';
       debtNotes = editingDebt?.notes || '';
+      debtSchedule = !editingDebt;
+      debtAccount = activeAccounts[0]?.id || '';
     } else if (next === 'debt_pay') {
       editingDebt = target?.debt;
       debtPayAmount = editingDebt ? editingDebt.min_payment / 100 : undefined;
       debtPayDay = today;
+      debtPayKind = 'installment';
       debtPayAccount = activeAccounts[0]?.id || '';
       debtPayRecord = Boolean(debtPayAccount);
     } else if (next === 'sinking') {
@@ -275,25 +297,33 @@
         });
         notice = 'Provento registrado!';
       } else if (modalMode === 'debt') {
+        const balCents = Math.round((debtBalance || 0) * 100);
         const payload = {
           name: debtName.trim(),
-          balance: Math.round((debtBalance || 0) * 100),
+          loan_type: debtType,
+          balance: balCents,
+          original_amount: debtOriginal && debtOriginal > 0 ? Math.round(debtOriginal * 100) : balCents || undefined,
           interest_rate_monthly: Number(debtRate),
           min_payment: Math.round((debtMin || 0) * 100),
+          total_installments: debtTotalInst ? Number(debtTotalInst) : null,
+          paid_installments: Number(debtPaidInst || 0),
           due_day: debtDue || null,
           creditor: debtCreditor.trim() || null,
           notes: debtNotes.trim() || null,
+          schedule_in_agenda: !editingDebt && debtSchedule,
+          account: !editingDebt && debtSchedule ? debtAccount || null : null,
         };
         await financeAction(editingDebt ? 'debts/' + editingDebt.id : 'debts', payload, editingDebt ? 'PUT' : 'POST');
-        notice = editingDebt ? 'Dívida atualizada.' : 'Dívida cadastrada.';
+        notice = editingDebt ? 'Empréstimo atualizado.' : debtSchedule ? 'Empréstimo cadastrado e parcelas agendadas!' : 'Empréstimo cadastrado.';
       } else if (modalMode === 'debt_pay' && editingDebt) {
         await financeAction(`debts/${editingDebt.id}/pay`, {
           amount: Math.round((debtPayAmount || 0) * 100),
           day: debtPayDay,
+          payment_kind: debtPayKind,
           account: debtPayRecord ? debtPayAccount || null : null,
           record_entry: debtPayRecord,
         });
-        notice = 'Amortização registrada!';
+        notice = debtPayKind === 'extra' ? 'Amortização extra registrada!' : 'Parcela do empréstimo registrada!';
       } else if (modalMode === 'sinking') {
         const payload = {
           name: sfName.trim(),
@@ -413,10 +443,15 @@
   {:else if tab === 'Dívidas'}
     <div class="sub-head">
       <div>
-        <h3>Dívidas e financiamentos · Simulador Bola de Neve vs. Avalanche</h3>
-        <small>Saldo devedor total: <b data-flow="expense">{money(totalDebtBalance, $hideValues)}</b> · Parcelas mínimas: {money(totalMinPayments, $hideValues)}/mês</small>
+        <h3>Empréstimos e financiamentos · Simulador Bola de Neve vs. Avalanche</h3>
+        <small>Saldo devedor total: <b data-flow="expense">{money(totalDebtBalance, $hideValues)}</b> · Parcelas mensais: {money(totalMinPayments, $hideValues)}/mês</small>
       </div>
-      <button type="button" class="primary" on:click={() => openModal('debt')}>＋ Cadastrar dívida</button>
+      <div class="btn-row">
+        {#if openAssistant}
+          <button type="button" on:click={openAssistant}>✨ Plano IA de quitação</button>
+        {/if}
+        <button type="button" class="primary" on:click={() => openModal('debt')}>＋ Novo empréstimo</button>
+      </div>
     </div>
 
     {#if debts.some((d) => d.balance > 0)}
@@ -446,28 +481,34 @@
     {/if}
 
     {#each debts as debt (debt.id)}
+      {@const orig = Math.max(debt.original_amount || debt.balance, 1)}
+      {@const paidPct = Math.min(100, Math.max(0, Math.round(((orig - debt.balance) / orig) * 100)))}
+      {@const annualPct = ((Math.pow(1 + debt.interest_rate_monthly / 100, 12) - 1) * 100).toFixed(1)}
       <div class="line">
-        <div>
-          <b>{debt.name}</b>
+        <div style="flex:1;min-width:min(100%,240px)">
+          <b>{debt.name} <span class="pill">{loanTypeLabels[debt.loan_type || 'pessoal']}</span></b>
           <small>
-            Juros {debt.interest_rate_monthly}% a.m. · Mínimo {money(debt.min_payment, $hideValues)}/mês
+            Juros {debt.interest_rate_monthly}% a.m. ({annualPct}% a.a.) · Parcela {money(debt.min_payment, $hideValues)}/mês
+            {#if debt.total_installments} · {debt.paid_installments || 0}/{debt.total_installments} pagas{/if}
             {#if debt.due_day} · Vence dia {debt.due_day}{/if}
             {#if debt.creditor} · {debt.creditor}{/if}
           </small>
+          <progress value={paidPct} max="100" aria-label={`Progresso de quitação de ${debt.name}`}></progress>
+          <small>{paidPct}% quitado{debt.original_amount ? ` de ${money(debt.original_amount, $hideValues)}` : ''}</small>
         </div>
         <strong data-flow={debt.balance > 0 ? 'expense' : 'income'}>
-          {debt.balance > 0 ? money(debt.balance, $hideValues) : 'Quitada ✓'}
+          {debt.balance > 0 ? money(debt.balance, $hideValues) : 'Quitado ✓'}
         </strong>
         <div class="btn-row">
           {#if debt.balance > 0}
-            <button type="button" class="primary" on:click={() => openModal('debt_pay', { debt })}>Amortizar</button>
+            <button type="button" class="primary" on:click={() => openModal('debt_pay', { debt })}>Pagar / Amortizar</button>
           {/if}
           <button type="button" on:click={() => openModal('debt', { debt })}>✎</button>
           <button type="button" class="danger-ghost" on:click={() => removeResource('debts/' + debt.id, debt.name)}>🗑</button>
         </div>
       </div>
     {:else}
-      <p class="empty">Nenhuma dívida ou financiamento cadastrado. Ótimo sinal — ou cadastre aqui para simular a quitação mais barata.</p>
+      <p class="empty">Nenhum empréstimo ou financiamento cadastrado. Cadastre aqui ou conte no chat da ✨ Assistente IA para ela cadastrar e montar seu plano de quitação!</p>
     {/each}
 
   {:else if tab === 'FIRE'}
@@ -624,18 +665,21 @@
   {/if}
 </section>
 
-<dialog bind:this={dialog} aria-labelledby="wealth-dialog-title" on:cancel={(e) => { if (busy) e.preventDefault(); }}>
+<dialog bind:this={dialog} use:lightDismiss={busy} aria-labelledby="wealth-dialog-title" on:cancel={(e) => { if (busy) e.preventDefault(); }}>
   <form on:submit|preventDefault={saveModal}>
-    <h2 id="wealth-dialog-title">
-      {{
-        inv: editingInv ? 'Editar ativo' : 'Novo investimento',
-        div: editingInv ? `Registrar provento · ${editingInv.name}` : 'Registrar provento',
-        debt: editingDebt ? 'Editar dívida' : 'Cadastrar dívida / financiamento',
-        debt_pay: editingDebt ? `Amortizar · ${editingDebt.name}` : 'Registrar amortização',
-        sinking: editingSinking ? 'Editar despesa sazonal' : 'Nova despesa sazonal',
-        sinking_add: editingSinking ? `Reservar · ${editingSinking.name}` : 'Adicionar reserva',
-      }[modalMode]}
-    </h2>
+    <div class="dialog-header">
+      <h2 id="wealth-dialog-title">
+        {{
+          inv: editingInv ? 'Editar ativo' : 'Novo investimento',
+          div: editingInv ? `Registrar provento · ${editingInv.name}` : 'Registrar provento',
+          debt: editingDebt ? 'Editar empréstimo' : 'Cadastrar empréstimo / financiamento',
+          debt_pay: editingDebt ? `Pagar / Amortizar · ${editingDebt.name}` : 'Registrar pagamento',
+          sinking: editingSinking ? 'Editar despesa sazonal' : 'Nova despesa sazonal',
+          sinking_add: editingSinking ? `Reservar · ${editingSinking.name}` : 'Adicionar reserva',
+        }[modalMode]}
+      </h2>
+      <button type="button" class="dialog-close" aria-label="Fechar" title="Fechar" disabled={busy} on:click={() => dialog.close()}>&times;</button>
+    </div>
     <fieldset disabled={busy}>
       {#if modalMode === 'inv'}
         <label>Nome do ativo<input required maxlength="100" bind:value={invName} placeholder="Ex. Tesouro Selic 2029, ITUB4, CDB 110% CDI" /></label>
@@ -691,26 +735,56 @@
         {/if}
 
       {:else if modalMode === 'debt'}
-        <label>Nome da dívida / financiamento<input required maxlength="100" bind:value={debtName} placeholder="Ex. Financiamento veículo, Empréstimo" /></label>
+        <div class="two-col">
+          <label>Nome do empréstimo<input required maxlength="100" bind:value={debtName} placeholder="Ex. Empréstimo Nubank, Financiamento" /></label>
+          <label>
+            Modalidade
+            <select bind:value={debtType}>
+              {#each Object.entries(loanTypeLabels) as [k, l]}<option value={k}>{l}</option>{/each}
+            </select>
+          </label>
+        </div>
         <div class="two-col">
           <label>Saldo devedor atual (R$)<input required inputmode="numeric" use:currencyInput={{ value: debtBalance, change: (v) => (debtBalance = v), min: 0, max: 999999999.99 }} /></label>
-          <label>Parcela mínima mensal (R$)<input required inputmode="numeric" use:currencyInput={{ value: debtMin, change: (v) => (debtMin = v), min: .01, max: 999999999.99 }} /></label>
+          <label>Valor original contratado (R$, opcional)<input inputmode="numeric" use:currencyInput={{ value: debtOriginal, change: (v) => (debtOriginal = v), min: 0, max: 999999999.99 }} /></label>
         </div>
-        <div class="two-col">
-          <label>Taxa de juros (% ao mês)<input type="number" required step="0.01" min="0" max="100" bind:value={debtRate} /></label>
+        <div class="three-col">
+          <label>Parcela mensal (R$)<input required inputmode="numeric" use:currencyInput={{ value: debtMin, change: (v) => (debtMin = v), min: .01, max: 999999999.99 }} /></label>
+          <label>Juros (% ao mês)<input type="number" required step="0.01" min="0" max="100" bind:value={debtRate} /></label>
           <label>Dia de vencimento<input type="number" min="1" max="31" bind:value={debtDue} /></label>
         </div>
-        <label>Credor / Banco (opcional)<input maxlength="80" bind:value={debtCreditor} /></label>
+        <div class="three-col">
+          <label>Total de parcelas<input type="number" min="1" max="480" bind:value={debtTotalInst} placeholder="Ex. 24" /></label>
+          <label>Parcelas já pagas<input type="number" min="0" max="480" bind:value={debtPaidInst} /></label>
+          <label>Banco / Credor<input maxlength="80" bind:value={debtCreditor} placeholder="Ex. Nubank, Inter" /></label>
+        </div>
+        {#if !editingDebt}
+          <label class="choice"><input type="checkbox" bind:checked={debtSchedule} /> Agendar automaticamente as parcelas restantes na Agenda de contas a pagar</label>
+          {#if debtSchedule && activeAccounts.length}
+            <label>Conta sugerida para débito<select bind:value={debtAccount}><option value="">Definir na baixa</option>{#each activeAccounts as a}<option value={a.id}>{a.name}</option>{/each}</select></label>
+          {/if}
+        {/if}
         <label>Observações<input maxlength="400" bind:value={debtNotes} /></label>
 
       {:else if modalMode === 'debt_pay'}
-        <label>Valor amortizado / pago (R$)<input required inputmode="numeric" use:currencyInput={{ value: debtPayAmount, change: (v) => (debtPayAmount = v), min: .01, max: 999999999.99 }} /></label>
-        <label>Data do pagamento<input type="date" required bind:value={debtPayDay} /></label>
-        {#if activeAccounts.length}
-          <label class="choice"><input type="checkbox" bind:checked={debtPayRecord} /> Registrar saída na conta bancária</label>
-          {#if debtPayRecord}
+        <div class="two-col">
+          <label>
+            Tipo de pagamento
+            <select bind:value={debtPayKind}>
+              <option value="installment">Parcela mensal (abate saldo e avança parcela)</option>
+              <option value="extra">Amortização extra (abate direto no saldo devedor)</option>
+            </select>
+          </label>
+          <label>Valor pago (R$)<input required inputmode="numeric" use:currencyInput={{ value: debtPayAmount, change: (v) => (debtPayAmount = v), min: .01, max: 999999999.99 }} /></label>
+        </div>
+        <div class="two-col">
+          <label>Data do pagamento<input type="date" required bind:value={debtPayDay} /></label>
+          {#if activeAccounts.length && debtPayRecord}
             <label>Conta<select required bind:value={debtPayAccount}>{#each activeAccounts as a}<option value={a.id}>{a.name}</option>{/each}</select></label>
           {/if}
+        </div>
+        {#if activeAccounts.length}
+          <label class="choice"><input type="checkbox" bind:checked={debtPayRecord} /> Registrar saída automaticamente no extrato da conta</label>
         {/if}
 
       {:else if modalMode === 'sinking'}
@@ -782,6 +856,7 @@
   .goal-card { border: 1px solid var(--line); border-radius: 14px; padding: 1rem; display: grid; gap: .55rem; background: var(--card); }
   progress { width: 100%; height: 6px; accent-color: #4940bb; }
   .two-col { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: .85rem; }
+  .three-col { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 160px), 1fr)); gap: .75rem; }
   .inner-panel { border: 1px solid var(--line); border-radius: 14px; padding: 1rem; background: var(--card); }
   .restore-box { margin-top: .85rem; padding-top: .85rem; border-top: 1px solid var(--line); display: grid; gap: .65rem; }
   .pluggy-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); gap: .75rem; margin-top: .85rem; align-items: end; }

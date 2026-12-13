@@ -3,6 +3,7 @@
   import { financeAction, type BankAccount, type CreditCard, type CardInvoice, type Currency } from './api';
   import { accountTypeLabels, DEFAULT_FX_RATES, hideValues, isReserveType, money, toBrlCents } from './finance';
   import { currencyInput } from './currencyInput';
+  import { lightDismiss } from './lightDismiss';
 
   export let accounts: BankAccount[], cards: CreditCard[], invoices: CardInvoice[];
   export let balances: Map<string, number>, busy: boolean, today: string;
@@ -218,9 +219,12 @@
   {/if}
 </section>
 
-<dialog bind:this={reconcileDialog} aria-labelledby="reconcile-title" on:cancel={(e) => { if (saving) e.preventDefault(); }}>
+<dialog bind:this={reconcileDialog} use:lightDismiss={saving} aria-labelledby="reconcile-title" on:cancel={(e) => { if (saving) e.preventDefault(); }}>
   <form on:submit|preventDefault={saveReconcile}>
-    <h2 id="reconcile-title">Bater saldo com o banco</h2>
+    <div class="dialog-header">
+      <h2 id="reconcile-title">Bater saldo com o banco</h2>
+      <button type="button" class="dialog-close" aria-label="Fechar" title="Fechar" disabled={saving} on:click={() => reconcileDialog.close()}>&times;</button>
+    </div>
     <fieldset disabled={saving}>
       {#if reconciling}
         <p><strong>{reconciling.name}</strong> · Saldo atual no app: <b>{money(balances.get(reconciling.id) ?? 0, $hideValues)}</b></p>

@@ -20,6 +20,7 @@ def connection():
 COLLECTIONS = (
     "accounts", "entries", "plans", "budgets", "cards", "purchases",
     "invoices", "goals", "rules", "investments", "debts", "sinking_funds",
+    "assistant_profile",
 )
 
 

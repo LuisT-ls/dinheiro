@@ -464,6 +464,61 @@ html.dark dialog textarea::placeholder {
   color: #8294b0;
 }
 
+dialog .dialog-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+
+dialog .dialog-header-main {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+  min-width: 0;
+  flex: 1;
+}
+
+dialog button.dialog-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2.25rem;
+  height: 2.25rem;
+  min-width: 2.25rem;
+  min-height: 2.25rem;
+  padding: 0;
+  margin: -0.25rem -0.25rem 0 0;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted, #5e6b80);
+  font-size: 1.4rem;
+  line-height: 1;
+  font-weight: 500;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+dialog button.dialog-close:hover:not(:disabled) {
+  background: var(--soft, #f1f5f9);
+  border-color: var(--line, #e0e5ed);
+  color: #0f172a;
+}
+
+html.dark dialog button.dialog-close:hover:not(:disabled) {
+  background: var(--soft, #202b40);
+  border-color: var(--line, #354158);
+  color: #f8fafc;
+}
+
+dialog button.dialog-close:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
 [data-flow="income"] { color: var(--finance-income); }
 [data-flow="expense"] { color: var(--finance-expense); }
 [data-flow="neutral"] { color: var(--muted, #56647c); }
