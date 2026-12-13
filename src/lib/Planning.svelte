@@ -1,6 +1,8 @@
 <script lang="ts">
   import { currencyInput } from '$lib/currencyInput';
   import { lightDismiss } from './lightDismiss';
+  import { haptic } from './haptics';
+  import { swipeRow } from './swipeRow';
   import { toast } from './toast';
   import { tick } from 'svelte';
   import {
@@ -530,6 +532,7 @@
         }
       }
       dialog.close();
+      haptic('success');
       await load();
     } catch (e) {
       error = e instanceof Error ? e.message : 'Falha ao salvar.';
@@ -563,7 +566,13 @@
       </div>
     </header>
     {#each agenda as r (r.key + '-' + r.index)}
-      <div class="line">
+      <div
+        class="line swipeable"
+        use:swipeRow={{
+          disabled: Boolean(r.settled) || (!active.length && !cards.length),
+          onSwipeRight: !r.settled && (active.length || cards.length) ? () => open('settle', r.key, r.index) : undefined,
+        }}
+      >
         <div>
           <b>{r.description}</b>
           <small>

@@ -300,7 +300,7 @@
     .toaster {
       right: 50%;
       transform: translateX(50%);
-      bottom: 0.85rem;
+      bottom: calc(4.85rem + env(safe-area-inset-bottom, 0px));
     }
   }
 

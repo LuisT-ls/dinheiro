@@ -13,6 +13,22 @@
   "background_color": "#0b1120",
   "theme_color": "#4f46e5",
   "categories": ["finance", "productivity", "utilities"],
+  "share_target": {
+    "action": "/financeiro/share-target",
+    "method": "POST",
+    "enctype": "multipart/form-data",
+    "params": {
+      "title": "title",
+      "text": "text",
+      "url": "url",
+      "files": [
+        {
+          "name": "receipt",
+          "accept": ["image/jpeg", "image/png", "image/webp", "image/*", "application/pdf"]
+        }
+      ]
+    }
+  },
   "icons": [
     {
       "src": "/icons/icon-192.png",

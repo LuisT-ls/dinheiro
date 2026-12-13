@@ -68,6 +68,8 @@
   } from '$lib/finance';
   import { computeDailyBudget, computeRunway, simulatePurchaseImpact } from '$lib/analytics';
   import { isVoiceSupported, startVoiceRecognition, type VoiceSession } from '$lib/voiceInput';
+  import { haptic } from '$lib/haptics';
+  import { swipeRow } from '$lib/swipeRow';
   import { exportJsonBackup, exportStatementCsv, exportStatementPdf } from '$lib/financeExport';
 
   const sections = ['Visão geral', '✨ Assistente IA', 'Análises', 'Movimentações', 'Contas', 'Cartões', 'Patrimônio', 'Planejamento'] as const;
@@ -108,11 +110,6 @@
 
   let ready = false, busy = false, error = '', feedback = '', storage: string | undefined;
   let lastLoadedAt = 0;
-
-  $: if (feedback) {
-    toast.success(feedback);
-    feedback = '';
-  }
 
   let today = financeToday();
   let month = today.slice(0, 7);
@@ -158,6 +155,17 @@
   let ritualDoAmortize = true;
   let ritualBusy = false;
   let ritualError = '';
+
+  // Mobile "Mais" bottom sheet + Pull-to-Refresh state
+  let moreDialog: HTMLDialogElement;
+  let pullDistance = 0;
+  let pullRefreshing = false;
+
+  $: if (feedback) {
+    haptic('success');
+    toast.success(feedback);
+    feedback = '';
+  }
 
   // Dialog & form state
   let cardsPanel: Cards;
@@ -471,6 +479,7 @@
     const params = new URLSearchParams(window.location.search);
     const shortcutTab = params.get('tab');
     const shortcutAction = params.get('action');
+    const hasSharedPayload = params.get('shared') === '1';
     if (shortcutTab === 'assistente') {
       section = '✨ Assistente IA';
     } else if (shortcutTab === 'emprestimos') {
@@ -481,6 +490,9 @@
     void load().then(() => {
       if (shortcutAction === 'new-entry') {
         openForm(active.length || cards.length ? 'entry' : 'account');
+      }
+      if (hasSharedPayload) {
+        void consumeSharedReceipt();
       }
     });
     void loadQuotesQuietly();
@@ -494,7 +506,51 @@
       }
     };
     document.addEventListener('visibilitychange', onVisibility);
-    return () => document.removeEventListener('visibilitychange', onVisibility);
+
+    // Elastic Pull-to-Refresh on mobile touch screens when at top of page
+    let ptrStartY = 0;
+    let ptrActive = false;
+    const onTouchStart = (e: TouchEvent) => {
+      if (e.touches.length !== 1 || window.scrollY > 2 || pullRefreshing || document.querySelector('dialog[open]')) return;
+      ptrStartY = e.touches[0].clientY;
+      ptrActive = true;
+    };
+    const onTouchMove = (e: TouchEvent) => {
+      if (!ptrActive) return;
+      const dy = e.touches[0].clientY - ptrStartY;
+      if (dy <= 0 || window.scrollY > 2) {
+        pullDistance = 0;
+        return;
+      }
+      // Apple rubber-band curve for pull-down resistance
+      pullDistance = Math.min(104, (dy * 160 * 0.55) / (160 + 0.55 * dy));
+    };
+    const onTouchEnd = () => {
+      if (!ptrActive) return;
+      ptrActive = false;
+      if (pullDistance >= 64 && !pullRefreshing) {
+        pullRefreshing = true;
+        haptic('light');
+        void load().finally(() => {
+          pullRefreshing = false;
+          pullDistance = 0;
+        });
+      } else {
+        pullDistance = 0;
+      }
+    };
+    window.addEventListener('touchstart', onTouchStart, { passive: true });
+    window.addEventListener('touchmove', onTouchMove, { passive: true });
+    window.addEventListener('touchend', onTouchEnd, { passive: true });
+    window.addEventListener('touchcancel', onTouchEnd, { passive: true });
+
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('touchstart', onTouchStart);
+      window.removeEventListener('touchmove', onTouchMove);
+      window.removeEventListener('touchend', onTouchEnd);
+      window.removeEventListener('touchcancel', onTouchEnd);
+    };
   });
 
   onDestroy(() => {
@@ -761,19 +817,18 @@
     if (active.length) await cardsPanel.registerPayment(invoice);
   }
 
-  async function handleReceiptOcr() {
-    const file = ocrInput?.files?.[0];
-    if (!file || ocrBusy) return;
+  async function processReceiptBlob(blob: Blob, mimeType: string, filename: string, sharedFromAndroid = false) {
+    if (ocrBusy) return;
     ocrBusy = true;
     smartError = '';
     try {
-      if (file.size > 4_000_000) throw new Error('Envie imagem ou PDF de até 4 MB.');
-      const buffer = await file.arrayBuffer();
+      if (blob.size > 4_000_000) throw new Error('Envie imagem ou PDF de até 4 MB.');
+      const buffer = await blob.arrayBuffer();
       const bytes = new Uint8Array(buffer);
       let binary = '';
       for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
       const data_base64 = btoa(binary);
-      const extracted = await parseReceiptOcr({ mime_type: file.type || 'image/jpeg', data_base64, filename: file.name });
+      const extracted = await parseReceiptOcr({ mime_type: mimeType || 'image/jpeg', data_base64, filename });
       await openForm('entry');
       kind = extracted.kind;
       paymentMethod = extracted.kind === 'entrada' ? 'debit' : extracted.method;
@@ -789,12 +844,50 @@
       taxDeductible = Boolean(extracted.tax_deductible);
       if (extracted.tax_category) taxCategory = extracted.tax_category;
       providerDoc = extracted.provider_doc || '';
-      feedback = 'Comprovante lido! Confira os campos e salve.';
+      feedback = sharedFromAndroid
+        ? '📷 Comprovante recebido do Android! Confira os campos e salve.'
+        : 'Comprovante lido! Confira os campos e salve.';
     } catch (e) {
-      smartError = e instanceof Error ? e.message : 'Falha ao ler comprovante.';
+      const msg = e instanceof Error ? e.message : 'Falha ao ler comprovante.';
+      smartError = msg;
+      toast.error(msg);
     } finally {
       ocrBusy = false;
       if (ocrInput) ocrInput.value = '';
+    }
+  }
+
+  async function handleReceiptOcr() {
+    const file = ocrInput?.files?.[0];
+    if (!file) return;
+    await processReceiptBlob(file, file.type || 'image/jpeg', file.name || 'comprovante');
+  }
+
+  async function consumeSharedReceipt() {
+    if (!browser || !('caches' in window)) return;
+    try {
+      window.history.replaceState({}, '', '/financeiro');
+      const cache = await caches.open('dinheiro-share-v1');
+      const metaRes = await cache.match('/_shared/meta.json');
+      if (!metaRes) return;
+      const meta = await metaRes.json();
+      const fileRes = meta.hasFile ? await cache.match('/_shared/receipt') : null;
+      await cache.delete('/_shared/meta.json');
+      await cache.delete('/_shared/receipt');
+
+      if (fileRes) {
+        const blob = await fileRes.blob();
+        await processReceiptBlob(blob, meta.mimeType || blob.type || 'image/jpeg', meta.filename || 'comprovante-pix', true);
+      } else {
+        const sharedText = [meta.title, meta.text].filter(Boolean).join(' ').trim();
+        if (sharedText) {
+          smartText = sharedText;
+          toast.info('Texto compartilhado recebido — interpretando…');
+          await interpretSmart();
+        }
+      }
+    } catch {
+      // ignore if share cache unavailable
     }
   }
 
@@ -1118,9 +1211,30 @@
   </nav>
 
   <div id="finance-content" tabindex="-1">
+    {#if pullDistance > 8 || pullRefreshing}
+      <div class="ptr-indicator" style:transform={`translateY(${Math.min(52, pullDistance * 0.6)}px)`} aria-live="polite">
+        <span class="ptr-spinner" class:spinning={pullRefreshing}>↻</span>
+        <span>{pullRefreshing ? 'Atualizando saldos…' : pullDistance >= 64 ? 'Solte para atualizar' : 'Puxe para atualizar'}</span>
+      </div>
+    {/if}
+
     {#if feedback}<p role="status" class="notice">{feedback}</p>{/if}
     {#if error}<p role="alert" class="error-banner">{error} <button type="button" on:click={load}>Tentar novamente</button></p>{/if}
-    {#if !ready && busy}<p>Carregando painel financeiro…</p>{/if}
+    {#if !ready && busy}
+      <div class="skeleton-shell" aria-busy="true" aria-label="Carregando painel financeiro">
+        <div class="skeleton-grid">
+          <div class="sk-card sk-hero"></div>
+          <div class="sk-card"></div>
+          <div class="sk-card"></div>
+          <div class="sk-card"></div>
+        </div>
+        <div class="sk-wide"></div>
+        <div class="sk-two">
+          <div class="sk-tall"></div>
+          <div class="sk-tall"></div>
+        </div>
+      </div>
+    {/if}
 
     {#if ready}
       {#if (section === 'Visão geral' || section === 'Movimentações') && (active.length || cards.length)}
@@ -1745,7 +1859,14 @@
                 </small>
               </div>
               {#each group.items as e (entryUniqueKey(e) + '-' + (e.installmentNumber || 0))}
-                <div class="row">
+                <div
+                  class="row"
+                  use:swipeRow={{
+                    disabled: Boolean(e.invoice),
+                    onSwipeLeft: !e.invoice ? () => openForm(e.kind === 'transferência' ? 'transfer' : 'entry', undefined, e) : undefined,
+                    onSwipeRight: !e.invoice ? () => toggleSelect(e) : undefined,
+                  }}
+                >
                   <div class="row-left">
                     {#if !e.invoice}
                       <input
@@ -2275,16 +2396,91 @@
 </dialog>
 
 {#if ready}
-  <button
-    type="button"
-    class="mobile-fab"
-    aria-label={active.length || cards.length ? 'Novo lançamento rápido' : 'Cadastrar conta'}
-    title={active.length || cards.length ? 'Novo lançamento' : 'Cadastrar conta'}
-    on:click={() => openForm(active.length || cards.length ? 'entry' : 'account')}
-  >
-    ＋
-  </button>
+  <!-- Native Mobile Bottom Tab Bar (thumb-friendly 1-hand navigation) -->
+  <nav class="mobile-tabbar" aria-label="Navegação rápida mobile">
+    <button
+      type="button"
+      class="mtab"
+      class:active={section === 'Visão geral'}
+      on:click={() => { haptic('light'); void navigate('Visão geral'); }}
+    >
+      <span class="mtab-ic" aria-hidden="true">⌂</span>
+      <span>Início</span>
+    </button>
+    <button
+      type="button"
+      class="mtab"
+      class:active={section === 'Movimentações'}
+      on:click={() => { haptic('light'); void navigate('Movimentações'); }}
+    >
+      <span class="mtab-ic" aria-hidden="true">≡</span>
+      <span>Extrato</span>
+    </button>
+    <button
+      type="button"
+      class="mtab-plus"
+      aria-label={active.length || cards.length ? 'Novo lançamento rápido' : 'Cadastrar conta'}
+      on:click={() => { haptic('light'); openForm(active.length || cards.length ? 'entry' : 'account'); }}
+    >
+      ＋
+    </button>
+    <button
+      type="button"
+      class="mtab"
+      class:active={section === '✨ Assistente IA'}
+      on:click={() => { haptic('light'); void navigate('✨ Assistente IA'); }}
+    >
+      <span class="mtab-ic" aria-hidden="true">✨</span>
+      <span>IA</span>
+    </button>
+    <button
+      type="button"
+      class="mtab"
+      class:active={!['Visão geral', 'Movimentações', '✨ Assistente IA'].includes(section)}
+      on:click={() => { haptic('light'); moreDialog?.showModal(); }}
+    >
+      <span class="mtab-ic" aria-hidden="true">⋯</span>
+      <span>Mais</span>
+    </button>
+  </nav>
 {/if}
+
+<!-- Mobile "Mais" Navigation Bottom Sheet -->
+<dialog bind:this={moreDialog} use:lightDismiss aria-labelledby="more-sheet-title">
+  <div class="dialog-header">
+    <div>
+      <h2 id="more-sheet-title">Explorar Financeiro</h2>
+      <small>Acesse todas as ferramentas e simuladores.</small>
+    </div>
+    <button type="button" class="dialog-close" aria-label="Fechar" title="Fechar" on:click={() => moreDialog.close()}>&times;</button>
+  </div>
+  <div class="more-grid">
+    <button type="button" class="more-tile" on:click={() => { moreDialog.close(); wealthTab = 'Dívidas'; void navigate('Patrimônio'); }}>
+      <span>🏦</span><b>Empréstimos & Dívidas</b>
+    </button>
+    <button type="button" class="more-tile" on:click={() => { moreDialog.close(); void navigate('Cartões'); }}>
+      <span>💳</span><b>Cartões de crédito</b>
+    </button>
+    <button type="button" class="more-tile" on:click={() => { moreDialog.close(); void navigate('Contas'); }}>
+      <span>🏛</span><b>Contas bancárias</b>
+    </button>
+    <button type="button" class="more-tile" on:click={() => { moreDialog.close(); void navigate('Planejamento'); }}>
+      <span>📅</span><b>Agenda & Metas</b>
+    </button>
+    <button type="button" class="more-tile" on:click={() => { moreDialog.close(); void navigate('Análises'); }}>
+      <span>📊</span><b>Análises & IRPF</b>
+    </button>
+    <button type="button" class="more-tile" on:click={() => { moreDialog.close(); openBuySimulator(); }}>
+      <span>🛍</span><b>Posso comprar?</b>
+    </button>
+    <button type="button" class="more-tile" on:click={() => { moreDialog.close(); openSalaryRitual(); }}>
+      <span>💰</span><b>Ritual do Salário</b>
+    </button>
+    <a href="/configuracoes" class="more-tile" on:click={() => moreDialog.close()}>
+      <span>🔒</span><b>Modo Cofre & Ajustes</b>
+    </a>
+  </div>
+</dialog>
 
 <style>
   .alert-count { display: inline-grid; place-items: center; min-width: 1.35rem; padding: .1rem .35rem; margin-left: .4rem; border-radius: 99px; font-size: .72rem; background: var(--finance-expense-soft); color: var(--finance-expense); }
@@ -2532,26 +2728,138 @@
     .section-nav { margin-inline: -1rem; padding-inline: .5rem; }
     .section-nav button { padding: .85rem .65rem; }
     .metrics { gap: .6rem; }
-    .mobile-fab { display: inline-grid; }
-    .finance-app { padding-bottom: 4.5rem; }
+    .mobile-tabbar { display: grid; }
+    .finance-app { padding-bottom: calc(5.2rem + env(safe-area-inset-bottom, 0px)); }
   }
-  .mobile-fab {
+
+  /* Skeleton Shimmer Loader */
+  .skeleton-shell { display: grid; gap: 1rem; margin-top: .5rem; }
+  .skeleton-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: .85rem; }
+  .sk-two { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr)); gap: 1rem; }
+  .sk-card, .sk-wide, .sk-tall {
+    border-radius: 16px;
+    background: linear-gradient(90deg, var(--soft, #eef1f6) 25%, var(--line, #e2e8f0) 50%, var(--soft, #eef1f6) 75%);
+    background-size: 220% 100%;
+    animation: sk-shimmer 1.35s linear infinite;
+  }
+  .sk-card { height: 118px; }
+  .sk-hero { opacity: .88; }
+  .sk-wide { height: 145px; }
+  .sk-tall { height: 220px; }
+  @keyframes sk-shimmer {
+    from { background-position: 200% 0; }
+    to { background-position: -20% 0; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .sk-card, .sk-wide, .sk-tall { animation: none; }
+  }
+
+  /* Pull-to-Refresh Indicator */
+  .ptr-indicator {
+    display: inline-flex;
+    align-items: center;
+    gap: .45rem;
+    margin: 0 auto .65rem;
+    padding: .42rem .9rem;
+    border-radius: 999px;
+    background: var(--card, #fff);
+    border: 1px solid var(--line, #dce1ec);
+    box-shadow: 0 8px 20px -6px rgba(15, 23, 42, 0.16);
+    font-size: .78rem;
+    font-weight: 700;
+    color: var(--muted, #5e6b80);
+    width: fit-content;
+  }
+  .ptr-spinner { display: inline-block; font-size: .95rem; }
+  .ptr-spinner.spinning { animation: ptr-spin .75s linear infinite; }
+  @keyframes ptr-spin { to { transform: rotate(360deg); } }
+
+  /* Native Mobile Bottom Tab Bar */
+  .mobile-tabbar {
     display: none;
     position: fixed;
-    right: 1rem;
-    bottom: calc(1rem + env(safe-area-inset-bottom, 0px));
-    z-index: 50;
-    width: 54px;
-    height: 54px;
-    padding: 0;
-    place-items: center;
-    border-radius: 999px;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 60;
+    grid-template-columns: repeat(5, 1fr);
+    align-items: center;
+    padding: .4rem .5rem calc(.45rem + env(safe-area-inset-bottom, 0px));
+    background: rgba(255, 255, 255, 0.86);
+    backdrop-filter: blur(20px) saturate(180%);
+    border-top: 1px solid var(--line, #e0e5ed);
+    box-shadow: 0 -8px 24px -10px rgba(15, 23, 42, 0.14);
+  }
+  :global(html.dark) .mobile-tabbar {
+    background: rgba(15, 23, 42, 0.88);
+    border-top-color: var(--line, #354158);
+  }
+  @media (prefers-reduced-transparency: reduce) {
+    .mobile-tabbar {
+      backdrop-filter: none;
+      background: var(--card, #ffffff);
+    }
+  }
+  .mtab {
+    display: grid;
+    justify-items: center;
+    gap: .15rem;
     border: 0;
+    background: transparent;
+    padding: .3rem .2rem;
+    font-size: .68rem;
+    font-weight: 700;
+    color: var(--muted, #5e6b80);
+    border-radius: 10px;
+  }
+  .mtab.active {
+    color: #4f46e5;
+  }
+  :global(html.dark) .mtab.active {
+    color: #a5b4fc;
+  }
+  .mtab-ic {
+    font-size: 1.15rem;
+    line-height: 1.1;
+  }
+  .mtab-plus {
+    justify-self: center;
+    width: 48px;
+    height: 48px;
+    margin-top: -14px;
+    padding: 0;
+    display: grid;
+    place-items: center;
+    border: 0;
+    border-radius: 999px;
     background: linear-gradient(135deg, #4f46e5, #6366f1);
     color: #ffffff;
-    font-size: 1.55rem;
+    font-size: 1.45rem;
     font-weight: 700;
     line-height: 1;
-    box-shadow: 0 12px 28px -6px rgba(79, 70, 229, 0.55);
+    box-shadow: 0 10px 24px -6px rgba(79, 70, 229, 0.58);
   }
+
+  /* "Mais" Bottom Sheet Grid */
+  .more-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: .6rem;
+    margin-top: .9rem;
+  }
+  .more-tile {
+    display: flex;
+    align-items: center;
+    gap: .55rem;
+    padding: .75rem .8rem;
+    border-radius: 12px;
+    border: 1px solid var(--line, #dce1ec);
+    background: var(--soft, #f6f7fb);
+    color: inherit;
+    text-decoration: none;
+    text-align: left;
+    font-size: .82rem;
+    font-weight: 650;
+  }
+  .more-tile span { font-size: 1.15rem; }
 </style>

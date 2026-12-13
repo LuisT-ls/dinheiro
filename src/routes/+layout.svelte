@@ -5,7 +5,9 @@
   import { onMount } from 'svelte';
   import { getSessionStatus, revokeAccess } from '$lib/auth';
   import { canInstall, initPwa, isStandalone, promptPwaInstall } from '$lib/pwa';
+  import { initVault, lockVaultNow, vaultSettings } from '$lib/vault';
   import Toaster from '$lib/Toaster.svelte';
+  import VaultLock from '$lib/VaultLock.svelte';
   import '../app.css';
 
   const navigation = [
@@ -72,6 +74,7 @@
   onMount(() => {
     initializeTheme();
     const cleanupPwa = initPwa();
+    const cleanupVault = initVault();
     isOnline = navigator.onLine;
     const handleOnline = () => (isOnline = true);
     const handleOffline = () => (isOnline = false);
@@ -80,6 +83,7 @@
     void enforceAccess();
     return () => {
       cleanupPwa();
+      cleanupVault();
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
     };
@@ -130,6 +134,17 @@
                 <span>Instalar app</span>
               </button>
             {/if}
+            {#if $vaultSettings.lockEnabled}
+              <button
+                type="button"
+                class="settings-link"
+                on:click={lockVaultNow}
+                aria-label="Bloquear app agora (Modo Cofre)"
+                title="Bloquear app (Modo Cofre)"
+              >
+                🔒
+              </button>
+            {/if}
             <a href="/configuracoes" class="settings-link" class:nav-active={$page.url.pathname === '/configuracoes'} aria-label="Configurações" title="Configurações">⚙</a>
             <button type="button" class="theme-toggle" on:click={toggleTheme} aria-label={theme === 'dark' ? 'Ativar modo claro' : 'Ativar modo escuro'} title={theme === 'dark' ? 'Modo claro' : 'Modo escuro'}><span aria-hidden="true">{theme === 'dark' ? '☀' : '☾'}</span><span class="hidden sm:inline">{theme === 'dark' ? 'Claro' : 'Escuro'}</span></button>
             {#if accessConfigured}<button type="button" class="rounded-lg px-2.5 py-2 text-xs font-bold text-slate-400 transition hover:bg-rose-50 hover:text-rose-600" on:click={logout} title="Sair">Sair</button>{/if}
@@ -155,6 +170,7 @@
 {/if}
 
 <Toaster />
+<VaultLock />
 
 <style lang="postcss">
   :global(.nav-active) {
