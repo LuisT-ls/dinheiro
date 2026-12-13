@@ -1,18 +1,72 @@
 {
-  "name": "Dinheiro — Orçamentos técnicos",
+  "id": "/financeiro",
+  "name": "Dinheiro — Gestão Financeira & IA",
   "short_name": "Dinheiro",
-  "description": "Monte, acompanhe e envie orçamentos técnicos.",
+  "description": "Controle total do seu dinheiro: contas, cartões, empréstimos, planejamento e Assistente Financeira IA.",
   "lang": "pt-BR",
-  "start_url": "/",
+  "dir": "ltr",
+  "start_url": "/financeiro?source=pwa",
+  "scope": "/",
   "display": "standalone",
-  "background_color": "#f8fafc",
+  "display_override": ["standalone", "minimal-ui"],
+  "orientation": "any",
+  "background_color": "#0b1120",
   "theme_color": "#4f46e5",
+  "categories": ["finance", "productivity", "utilities"],
   "icons": [
+    {
+      "src": "/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
     {
       "src": "/icon.svg",
       "sizes": "any",
       "type": "image/svg+xml",
-      "purpose": "any maskable"
+      "purpose": "any"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Novo lançamento",
+      "short_name": "Lançar",
+      "description": "Registrar um gasto ou entrada rapidamente",
+      "url": "/financeiro?action=new-entry",
+      "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "Assistente IA",
+      "short_name": "Assistente",
+      "description": "Abrir sua Assistente Financeira IA",
+      "url": "/financeiro?tab=assistente",
+      "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "Empréstimos",
+      "short_name": "Empréstimos",
+      "description": "Acompanhar empréstimos e simulador de quitação",
+      "url": "/financeiro?tab=emprestimos",
+      "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "Novo orçamento",
+      "short_name": "Orçamento",
+      "description": "Criar uma nova proposta comercial",
+      "url": "/",
+      "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png" }]
     }
   ]
 }

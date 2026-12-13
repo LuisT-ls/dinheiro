@@ -677,3 +677,15 @@ details > menu {
 [data-flow="income"] { color: var(--finance-income); }
 [data-flow="expense"] { color: var(--finance-expense); }
 [data-flow="neutral"] { color: var(--muted, #56647c); }
+
+/* Installed PWA standalone feel on Android / iOS (safe areas + native overscroll) */
+@media (display-mode: standalone) {
+  body {
+    overscroll-behavior-y: contain;
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+
+  header {
+    padding-top: env(safe-area-inset-top, 0px);
+  }
+}

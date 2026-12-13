@@ -53,7 +53,13 @@
 {#if ready}
   <div class="mx-auto flex min-h-[calc(100vh-12rem)] max-w-md items-center justify-center py-10">
     <section class="surface w-full p-6 text-center sm:p-8">
-      <span class="mx-auto grid h-14 w-14 place-items-center rounded-2xl bg-indigo-600 text-2xl font-black text-white shadow-lg shadow-indigo-200">$</span>
+      <img
+        src="/icons/icon-192.png"
+        alt="Logo Dinheiro"
+        width="64"
+        height="64"
+        class="mx-auto h-16 w-16 rounded-2xl shadow-xl shadow-indigo-950/25"
+      />
       <p class="eyebrow mt-6">Workspace privado</p>
       <h1 class="mt-2 text-2xl font-extrabold tracking-[-0.04em] text-slate-950">Acesso ao Dinheiro</h1>
       {#if unavailable}

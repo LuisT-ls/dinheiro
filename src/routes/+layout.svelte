@@ -4,6 +4,7 @@
   import { afterNavigate, goto } from '$app/navigation';
   import { onMount } from 'svelte';
   import { getSessionStatus, revokeAccess } from '$lib/auth';
+  import { canInstall, initPwa, isStandalone, promptPwaInstall } from '$lib/pwa';
   import Toaster from '$lib/Toaster.svelte';
   import '../app.css';
 
@@ -70,6 +71,7 @@
   if (browser) afterNavigate(enforceAccess);
   onMount(() => {
     initializeTheme();
+    const cleanupPwa = initPwa();
     isOnline = navigator.onLine;
     const handleOnline = () => (isOnline = true);
     const handleOffline = () => (isOnline = false);
@@ -77,6 +79,7 @@
     window.addEventListener('offline', handleOffline);
     void enforceAccess();
     return () => {
+      cleanupPwa();
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
     };
@@ -97,9 +100,15 @@
     {#if $page.url.pathname !== '/login' && !$page.url.pathname.startsWith('/compartilhar/')}
       <header class="border-b border-slate-200/80 bg-white/80 backdrop-blur-xl">
         <div class="mx-auto flex w-full max-w-7xl flex-wrap items-center justify-between gap-2 px-4 py-4 sm:px-6 lg:px-8">
-          <a href="/" class="flex items-center gap-3" aria-label="Dinheiro início">
-            <span class="grid h-9 w-9 place-items-center rounded-xl bg-indigo-600 text-lg font-black text-white shadow-lg shadow-indigo-200">$</span>
-            <span class="text-lg font-extrabold tracking-[-0.06em] text-slate-900">dinheiro<span class="text-indigo-500">.</span></span>
+          <a href="/financeiro" class="brand-link flex items-center gap-2.5" aria-label="Dinheiro início">
+            <img
+              src="/icons/logo-96.png"
+              alt=""
+              width="38"
+              height="38"
+              class="brand-icon h-9 w-9 rounded-[11px] shadow-md shadow-indigo-950/20"
+            />
+            <span class="text-[1.15rem] font-extrabold tracking-[-0.055em] text-slate-900">dinheiro<span class="brand-dot">.</span></span>
           </a>
 
           <div class="flex max-w-full flex-wrap items-center gap-2">
@@ -110,6 +119,17 @@
                 </a>
               {/each}
             </nav>
+            {#if $canInstall && !$isStandalone}
+              <button
+                type="button"
+                class="install-pwa-btn"
+                on:click={() => void promptPwaInstall()}
+                title="Instalar o app Dinheiro na tela inicial do seu aparelho"
+              >
+                <span aria-hidden="true">📲</span>
+                <span>Instalar app</span>
+              </button>
+            {/if}
             <a href="/configuracoes" class="settings-link" class:nav-active={$page.url.pathname === '/configuracoes'} aria-label="Configurações" title="Configurações">⚙</a>
             <button type="button" class="theme-toggle" on:click={toggleTheme} aria-label={theme === 'dark' ? 'Ativar modo claro' : 'Ativar modo escuro'} title={theme === 'dark' ? 'Modo claro' : 'Modo escuro'}><span aria-hidden="true">{theme === 'dark' ? '☀' : '☾'}</span><span class="hidden sm:inline">{theme === 'dark' ? 'Claro' : 'Escuro'}</span></button>
             {#if accessConfigured}<button type="button" class="rounded-lg px-2.5 py-2 text-xs font-bold text-slate-400 transition hover:bg-rose-50 hover:text-rose-600" on:click={logout} title="Sair">Sair</button>{/if}
@@ -149,5 +169,28 @@
 
   .settings-link {
     @apply grid h-9 w-9 place-items-center rounded-xl border border-slate-200 bg-white text-sm font-bold text-slate-500 transition hover:border-indigo-200 hover:bg-indigo-50 hover:text-indigo-700;
+  }
+
+  .install-pwa-btn {
+    @apply inline-flex items-center gap-1.5 rounded-xl border border-indigo-500 bg-indigo-600 px-3 py-2 text-xs font-bold text-white shadow-sm transition hover:bg-indigo-700;
+  }
+
+  .brand-icon {
+    display: block;
+    object-fit: cover;
+    transition: transform 180ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+  }
+
+  @media (hover: hover) and (pointer: fine) {
+    .brand-link:hover .brand-icon {
+      transform: scale(1.05);
+    }
+  }
+
+  .brand-dot {
+    background: linear-gradient(135deg, #34d399, #38bdf8);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
   }
 </style>

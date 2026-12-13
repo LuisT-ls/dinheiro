@@ -468,7 +468,21 @@
 
   onMount(() => {
     smartVoiceSupported = isVoiceSupported();
-    void load();
+    const params = new URLSearchParams(window.location.search);
+    const shortcutTab = params.get('tab');
+    const shortcutAction = params.get('action');
+    if (shortcutTab === 'assistente') {
+      section = '✨ Assistente IA';
+    } else if (shortcutTab === 'emprestimos') {
+      wealthTab = 'Dívidas';
+      section = 'Patrimônio';
+    }
+
+    void load().then(() => {
+      if (shortcutAction === 'new-entry') {
+        openForm(active.length || cards.length ? 'entry' : 'account');
+      }
+    });
     void loadQuotesQuietly();
     void loadFxQuietly();
     // Smart refresh: only reload on tab return if stale (> 5 minutes) instead of polling every 60s.
@@ -2260,6 +2274,18 @@
   </form>
 </dialog>
 
+{#if ready}
+  <button
+    type="button"
+    class="mobile-fab"
+    aria-label={active.length || cards.length ? 'Novo lançamento rápido' : 'Cadastrar conta'}
+    title={active.length || cards.length ? 'Novo lançamento' : 'Cadastrar conta'}
+    on:click={() => openForm(active.length || cards.length ? 'entry' : 'account')}
+  >
+    ＋
+  </button>
+{/if}
+
 <style>
   .alert-count { display: inline-grid; place-items: center; min-width: 1.35rem; padding: .1rem .35rem; margin-left: .4rem; border-radius: 99px; font-size: .72rem; background: var(--finance-expense-soft); color: var(--finance-expense); }
   .alert-count.warn { background: var(--finance-warn-soft); color: var(--finance-warn); }
@@ -2506,5 +2532,26 @@
     .section-nav { margin-inline: -1rem; padding-inline: .5rem; }
     .section-nav button { padding: .85rem .65rem; }
     .metrics { gap: .6rem; }
+    .mobile-fab { display: inline-grid; }
+    .finance-app { padding-bottom: 4.5rem; }
+  }
+  .mobile-fab {
+    display: none;
+    position: fixed;
+    right: 1rem;
+    bottom: calc(1rem + env(safe-area-inset-bottom, 0px));
+    z-index: 50;
+    width: 54px;
+    height: 54px;
+    padding: 0;
+    place-items: center;
+    border-radius: 999px;
+    border: 0;
+    background: linear-gradient(135deg, #4f46e5, #6366f1);
+    color: #ffffff;
+    font-size: 1.55rem;
+    font-weight: 700;
+    line-height: 1;
+    box-shadow: 0 12px 28px -6px rgba(79, 70, 229, 0.55);
   }
 </style>
