@@ -4,6 +4,7 @@
   import { accountTypeLabels, DEFAULT_FX_RATES, hideValues, isReserveType, money, toBrlCents } from './finance';
   import { currencyInput } from './currencyInput';
   import { lightDismiss } from './lightDismiss';
+  import { toast } from './toast';
 
   export let accounts: BankAccount[], cards: CreditCard[], invoices: CardInvoice[];
   export let balances: Map<string, number>, busy: boolean, today: string;
@@ -19,6 +20,11 @@
   let reconciling: BankAccount | undefined;
   let targetBalance: number | undefined;
   let reconcileDay = '', reconcileDesc = 'Ajuste de conciliação', reconcileError = '', reconcileNotice = '', saving = false;
+
+  $: if (reconcileNotice) {
+    toast.success(reconcileNotice);
+    reconcileNotice = '';
+  }
 
   function dismissMenu(node: HTMLDetailsElement) {
     const outside = (event: PointerEvent) => {
@@ -315,7 +321,7 @@
   .empty p { max-width: 30rem; margin: .7rem auto 1rem; }
   dialog { background: var(--card, #fff); border: 1px solid var(--line, #dce1ec); border-radius: 18px; padding: clamp(1rem, 2vw, 1.55rem); width: min(94vw, 440px); max-height: 90vh; margin: auto; color: inherit; }
   dialog:modal { overscroll-behavior: contain; }
-  dialog::backdrop { background: #10163088; overflow: hidden; overscroll-behavior: contain; }
+  dialog::backdrop { overflow: hidden; overscroll-behavior: contain; }
   fieldset, label { display: grid; gap: .4rem; }
   fieldset { gap: .85rem; margin-top: 1rem; border: 0; padding: 0; }
   label { font-size: .85rem; font-weight: 650; }

@@ -25,6 +25,8 @@
   import { exportJsonBackup } from './financeExport';
   import { currencyInput } from './currencyInput';
   import { lightDismiss } from './lightDismiss';
+  import HoldButton from './HoldButton.svelte';
+  import { toast } from './toast';
 
   export let accounts: BankAccount[], investments: Investment[] = [], debts: DebtItem[] = [], sinkingFunds: SinkingFund[] = [];
   export let fx: FxRatesResponse | null = null;
@@ -145,6 +147,13 @@
   let pluggyItemId = '', pluggyAccountId = '';
   let restoreMode: 'merge' | 'replace' = 'merge';
   let restoreInput: HTMLInputElement;
+  let pendingReplaceData: Record<string, unknown> | null = null;
+  let pendingReplaceFile = '';
+
+  $: if (notice) {
+    toast.success(notice);
+    notice = '';
+  }
 
   onMount(async () => {
     try {
@@ -176,23 +185,36 @@
   async function handleRestoreFile() {
     const file = restoreInput?.files?.[0];
     if (!file || busy) return;
-    if (restoreMode === 'replace' && !window.confirm('Modo SUBSTITUIR apagará todos os dados atuais do financeiro antes de restaurar o arquivo. Continuar?')) {
-      restoreInput.value = '';
-      return;
-    }
-    busy = true;
     error = '';
     try {
       const text = await file.text();
       const parsed = JSON.parse(text);
-      const res = await restoreFinanceBackup(parsed, restoreMode);
-      await load();
-      notice = `Backup restaurado (${restoreMode === 'replace' ? 'substituição total' : 'mesclagem'}): ${res.total} registro(s) processado(s).`;
+      if (restoreMode === 'replace') {
+        pendingReplaceData = parsed;
+        pendingReplaceFile = file.name;
+        return;
+      }
+      await executeRestore(parsed, 'merge');
     } catch (e) {
       error = e instanceof Error ? e.message : 'Arquivo JSON de backup inválido.';
     } finally {
-      busy = false;
       if (restoreInput) restoreInput.value = '';
+    }
+  }
+
+  async function executeRestore(parsed: Record<string, unknown>, mode: 'merge' | 'replace') {
+    busy = true;
+    error = '';
+    try {
+      const res = await restoreFinanceBackup(parsed, mode);
+      pendingReplaceData = null;
+      pendingReplaceFile = '';
+      await load();
+      notice = `Backup restaurado (${mode === 'replace' ? 'substituição total' : 'mesclagem'}): ${res.total} registro(s) processado(s).`;
+    } catch (e) {
+      error = e instanceof Error ? e.message : 'Falha ao restaurar backup.';
+    } finally {
+      busy = false;
     }
   }
 
@@ -736,6 +758,20 @@
             Selecionar arquivo `.json`
             <input type="file" accept=".json,application/json" bind:this={restoreInput} on:change={handleRestoreFile} disabled={busy} />
           </label>
+          {#if pendingReplaceData}
+            <div class="replace-confirm">
+              <small><b>⚠ Atenção:</b> restaurar <b>{pendingReplaceFile}</b> no modo Substituir apaga todos os dados atuais.</small>
+              <div class="btn-row">
+                <button type="button" on:click={() => { pendingReplaceData = null; pendingReplaceFile = ''; }}>Cancelar</button>
+                <HoldButton
+                  label="Segure para substituir tudo"
+                  holdingLabel="Substituindo…"
+                  disabled={busy}
+                  on:confirm={() => pendingReplaceData && executeRestore(pendingReplaceData, 'replace')}
+                />
+              </div>
+            </div>
+          {/if}
         </div>
       </div>
     </div>
@@ -977,13 +1013,14 @@
   .three-col { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 160px), 1fr)); gap: .75rem; }
   .inner-panel { border: 1px solid var(--line); border-radius: 14px; padding: 1rem; background: var(--card); }
   .restore-box { margin-top: .85rem; padding-top: .85rem; border-top: 1px solid var(--line); display: grid; gap: .65rem; }
+  .replace-confirm { padding: .75rem; border-radius: 10px; background: var(--finance-expense-soft); border: 1px solid var(--finance-expense); display: grid; gap: .55rem; }
   .pluggy-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); gap: .75rem; margin-top: .85rem; align-items: end; }
   .setup-steps { margin-top: .75rem; font-size: .84rem; color: var(--muted); display: grid; gap: .4rem; }
   .setup-steps ol { padding-left: 1.25rem; display: grid; gap: .25rem; }
   .empty { color: var(--muted); font-size: .86rem; margin-top: .85rem; }
   dialog { width: min(95vw, 680px); max-height: 92vh; margin: auto; color: inherit; }
   dialog:modal { overscroll-behavior: contain; }
-  dialog::backdrop { background: #10163088; overflow: hidden; overscroll-behavior: contain; }
+  dialog::backdrop { overflow: hidden; overscroll-behavior: contain; }
   fieldset, label:not(.choice) { display: grid; gap: .32rem; min-width: 0; }
   fieldset { gap: .68rem; margin-top: .85rem; border: 0; padding: 0; }
   .choice { display: flex; align-items: center; gap: .5rem; font-weight: 500; }

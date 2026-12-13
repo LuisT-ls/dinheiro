@@ -3,6 +3,7 @@
   import { onDestroy, onMount } from 'svelte';
   import { simulateLoanAmortization } from './analytics';
   import { isVoiceSupported, startVoiceRecognition, type VoiceSession } from './voiceInput';
+  import { toast } from './toast';
   import {
     applyAssistantActions,
     clearAssistantMessages,
@@ -107,9 +108,11 @@
   function toggleAutoApply() {
     autoApply = !autoApply;
     if (browser) localStorage.setItem(AUTO_APPLY_KEY, autoApply ? '1' : '0');
-    notice = autoApply
-      ? '⚡ Modo automático ativado: ao informar recebimentos, gastos, baixas ou empréstimos no chat, a IA aplicará direto no seu saldo.'
-      : 'Modo de confirmação ativado: a IA voltará a pedir 1 clique antes de alterar seu financeiro.';
+    toast.info(
+      autoApply
+        ? 'Modo automático ativado: a IA aplicará ações direto no seu saldo.'
+        : 'Modo de confirmação ativado: a IA pedirá 1 clique antes de salvar.',
+    );
   }
 
   const templates = [
@@ -217,7 +220,7 @@
         notes: profNotes.trim() || undefined,
       });
       showProfile = false;
-      notice = 'Perfil financeiro atualizado! Seu plano foi recalculado.';
+      toast.success('Perfil financeiro atualizado e plano recalculado!');
       await refreshPlan();
     } catch (e) {
       error = e instanceof Error ? e.message : 'Falha ao salvar perfil.';
@@ -234,7 +237,7 @@
     try {
       await createAssistantNote(txt, newMemoryCat);
       newMemoryText = '';
-      notice = 'Memória salva! A IA vai considerar isso nas próximas análises.';
+      toast.success('Memória salva na IA!');
       await refreshPlan();
     } catch (e) {
       error = e instanceof Error ? e.message : 'Não foi possível salvar a memória.';
@@ -294,9 +297,11 @@
       messages = messages.map((m) => (m.id === msg.id ? { ...m, applied: true } : m));
       await load();
       await refreshPlan();
-      notice = automatic
-        ? `⚡ Modo automático: ${res.applied} ação(ões) lançada(s) direto no seu financeiro e saldo atualizado!`
-        : `✓ ${res.applied} ação(ões) aplicada(s) no seu financeiro! Seu plano foi recalculado automaticamente.`;
+      toast.success(
+        automatic
+          ? `Modo automático: ${res.applied} ação(ões) lançada(s) no financeiro!`
+          : `${res.applied} ação(ões) aplicada(s) no seu financeiro!`,
+      );
     } catch (e) {
       error = e instanceof Error ? e.message : 'Não foi possível aplicar as ações.';
     } finally {
@@ -801,9 +806,35 @@
 
   .chat-composer { display: flex; gap: .55rem; align-items: stretch; }
   .chat-composer textarea { flex: 1; resize: vertical; min-height: 56px; }
-  .voice-btn { min-width: 48px; font-size: 1.1rem; display: inline-grid; place-items: center; }
-  .voice-btn.is-listening { background: #ef4444; border-color: #ef4444; color: white; animation: voice-pulse 1.1s infinite; }
-  @keyframes voice-pulse { 0%, 100% { box-shadow: 0 0 0 0 rgba(239, 68, 68, .45); } 50% { box-shadow: 0 0 0 8px rgba(239, 68, 68, 0); } }
+  .voice-btn { position: relative; min-width: 48px; font-size: 1.1rem; display: inline-grid; place-items: center; }
+  .voice-btn.is-listening { background: #ef4444; border-color: #ef4444; color: white; }
+  @media (prefers-reduced-motion: no-preference) {
+    .voice-btn.is-listening::after {
+      content: '';
+      position: absolute;
+      inset: -3px;
+      border-radius: inherit;
+      border: 2px solid #ef4444;
+      pointer-events: none;
+      animation: voice-ring 1.1s var(--ease-out, ease-out) infinite;
+    }
+    @keyframes voice-ring {
+      from { transform: scale(1); opacity: 0.7; }
+      to { transform: scale(1.28); opacity: 0; }
+    }
+    .act-row {
+      animation: act-enter 200ms var(--ease-out, ease-out) both;
+    }
+    .act-row:nth-child(2) { animation-delay: 0ms; }
+    .act-row:nth-child(3) { animation-delay: 40ms; }
+    .act-row:nth-child(4) { animation-delay: 80ms; }
+    .act-row:nth-child(5) { animation-delay: 120ms; }
+    .act-row:nth-child(6) { animation-delay: 160ms; }
+    @keyframes act-enter {
+      from { opacity: 0; transform: translateY(5px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+  }
   .whatif-box { margin-top: .75rem; padding: .75rem .85rem; background: var(--soft); border: 1px dashed var(--line); border-radius: 12px; display: grid; gap: .55rem; }
   .whatif-title { font-weight: 750; color: inherit; }
   .whatif-sliders { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr)); gap: .6rem; }

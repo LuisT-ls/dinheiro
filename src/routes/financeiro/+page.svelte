@@ -9,6 +9,8 @@
   import Cards from '$lib/Cards.svelte';
   import Planning from '$lib/Planning.svelte';
   import Wealth from '$lib/Wealth.svelte';
+  import HoldButton from '$lib/HoldButton.svelte';
+  import { toast } from '$lib/toast';
   import { onDestroy, onMount, tick } from 'svelte';
   import {
     addAccount,
@@ -106,6 +108,11 @@
 
   let ready = false, busy = false, error = '', feedback = '', storage: string | undefined;
   let lastLoadedAt = 0;
+
+  $: if (feedback) {
+    toast.success(feedback);
+    feedback = '';
+  }
 
   let today = financeToday();
   let month = today.slice(0, 7);
@@ -2017,19 +2024,24 @@
         <div class="actions-right">
           <!-- svelte-ignore a11y_autofocus -->
           <button type="button" autofocus={form === 'clear' || form === 'delete' || form === 'delete_entry'} on:click={() => dialog.close()}>Cancelar</button>
-          <button type="submit" class="primary" class:danger={form === 'clear' || form === 'delete' || form === 'delete_entry'}>
-            {busy
-              ? 'Salvando…'
-              : form === 'clear'
-                ? 'Limpar extrato'
-                : form === 'delete'
-                  ? 'Excluir conta'
-                  : form === 'delete_entry'
-                    ? 'Confirmar exclusão'
-                    : form === 'transfer'
-                      ? 'Confirmar transferência'
-                      : 'Salvar'}
-          </button>
+          {#if form === 'clear' || form === 'delete'}
+            <HoldButton
+              label={form === 'clear' ? 'Segure para limpar extrato' : 'Segure para excluir conta'}
+              holdingLabel={form === 'clear' ? 'Limpando…' : 'Excluindo…'}
+              disabled={busy}
+              on:confirm={() => void save()}
+            />
+          {:else}
+            <button type="submit" class="primary" class:danger={form === 'delete_entry'}>
+              {busy
+                ? 'Salvando…'
+                : form === 'delete_entry'
+                  ? 'Confirmar exclusão'
+                  : form === 'transfer'
+                    ? 'Confirmar transferência'
+                    : 'Salvar'}
+            </button>
+          {/if}
         </div>
       </div>
     </fieldset>
@@ -2302,9 +2314,34 @@
   .alert-dismiss { border: 0; background: transparent; color: var(--muted); padding: .2rem .45rem; font-size: 1.15rem; line-height: 1; border-radius: 99px; }
   .alert-dismiss:hover { background: var(--card); color: inherit; }
   .mini { padding: .35rem .65rem; font-size: .78rem; }
-  .voice-btn { min-width: 44px; font-size: 1.05rem; display: inline-grid; place-items: center; }
-  .voice-btn.is-listening { background: #ef4444; border-color: #ef4444; color: white; animation: voice-pulse 1.1s infinite; }
-  @keyframes voice-pulse { 0%, 100% { box-shadow: 0 0 0 0 rgba(239, 68, 68, .45); } 50% { box-shadow: 0 0 0 8px rgba(239, 68, 68, 0); } }
+  .voice-btn { position: relative; min-width: 44px; font-size: 1.05rem; display: inline-grid; place-items: center; }
+  .voice-btn.is-listening { background: #ef4444; border-color: #ef4444; color: white; }
+  @media (prefers-reduced-motion: no-preference) {
+    .voice-btn.is-listening::after {
+      content: '';
+      position: absolute;
+      inset: -3px;
+      border-radius: inherit;
+      border: 2px solid #ef4444;
+      pointer-events: none;
+      animation: voice-ring 1.1s var(--ease-out, ease-out) infinite;
+    }
+    @keyframes voice-ring {
+      from { transform: scale(1); opacity: 0.7; }
+      to { transform: scale(1.28); opacity: 0; }
+    }
+    .metrics > article {
+      animation: kpi-stagger 220ms var(--ease-out, ease-out) both;
+    }
+    .metrics > article:nth-child(1) { animation-delay: 0ms; }
+    .metrics > article:nth-child(2) { animation-delay: 40ms; }
+    .metrics > article:nth-child(3) { animation-delay: 80ms; }
+    .metrics > article:nth-child(4) { animation-delay: 120ms; }
+    @keyframes kpi-stagger {
+      from { opacity: 0; transform: translateY(6px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+  }
   .daily-strip { margin-top: .85rem; padding: .85rem 1rem; border-radius: 12px; background: var(--soft, #f6f7fb); border: 1px solid var(--line, #dce1ec); border-left: 4px solid #10b981; display: flex; align-items: center; justify-content: space-between; gap: .85rem; flex-wrap: wrap; }
   .daily-strip.status-tight { border-left-color: #f59e0b; }
   .daily-strip.status-over { border-left-color: #ef4444; background: var(--finance-expense-soft, #fef2f2); }
@@ -2451,7 +2488,7 @@
   dialog { width: min(94vw, 480px); max-height: 92vh; margin: auto; color: inherit; }
   dialog.wide { width: min(95vw, 760px); }
   dialog:modal { overscroll-behavior: contain; }
-  dialog::backdrop { background: #10163088; overflow: hidden; overscroll-behavior: contain; }
+  dialog::backdrop { overflow: hidden; overscroll-behavior: contain; }
   fieldset, label:not(.ocr-btn):not(.choice):not(.sr-only) { display: grid; gap: .32rem; min-width: 0; }
   fieldset { gap: .68rem; margin-top: .85rem; border: 0; padding: 0; }
   label { font-size: .82rem; font-weight: 650; }

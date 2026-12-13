@@ -724,7 +724,6 @@
   }
 
   .finance-bridge-dialog::backdrop {
-    background: rgba(15, 23, 42, 0.55);
     overflow: hidden;
     overscroll-behavior: contain;
   }

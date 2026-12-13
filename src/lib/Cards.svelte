@@ -12,6 +12,7 @@
   import { buildCardCommitments, hideValues, money, parseTagsInput } from './finance';
   import { currencyInput } from './currencyInput';
   import { lightDismiss } from './lightDismiss';
+  import { toast } from './toast';
 
   export let cards: CreditCard[], purchases: CardPurchase[], invoices: CardInvoice[], accounts: BankAccount[];
   export let selectedAccount = '';
@@ -28,6 +29,11 @@
   let targetPurchase: CardPurchase | undefined;
   let commitmentScope: 'card' | 'all' = 'card';
   let busy = false, error = '', notice = '';
+
+  $: if (notice) {
+    toast.success(notice);
+    notice = '';
+  }
 
   $: visibleCards = selectedAccount ? cards.filter((c) => c.account === selectedAccount) : cards;
   $: card = visibleCards.find((c) => c.id === selectedCard) ?? visibleCards[0];
@@ -421,7 +427,7 @@
   dialog { margin: auto; width: min(94vw, 460px); max-height: 92vh; color: inherit; }
   dialog.wide { width: min(95vw, 700px); }
   dialog:modal { overscroll-behavior: contain; }
-  dialog::backdrop { background: #10163088; overflow: hidden; overscroll-behavior: contain; }
+  dialog::backdrop { overflow: hidden; overscroll-behavior: contain; }
   fieldset, label { display: grid; gap: .32rem; min-width: 0; }
   fieldset { gap: .7rem; margin-top: .85rem; border: 0; padding: 0; }
   label { font-size: .82rem; font-weight: 650; }

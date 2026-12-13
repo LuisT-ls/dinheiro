@@ -137,7 +137,7 @@
         <div class="flex items-center justify-between gap-3"><div><p class="eyebrow">Evolução</p><h2 class="mt-1 text-base font-bold text-slate-900">Propostas nos últimos 6 meses</h2></div><span class="text-xs font-semibold text-slate-400">valor total</span></div>
         <div class="mt-6 space-y-4">
           {#each monthlyData as month}
-            <div class="grid grid-cols-[42px_minmax(0,1fr)_82px] items-center gap-3"><span class="text-xs font-bold capitalize text-slate-500">{month.label}</span><div class="h-3 overflow-hidden rounded-full bg-slate-100"><div class="h-full rounded-full bg-indigo-500 transition-all" style={`width: ${(month.value / maxMonthlyValue) * 100}%`}></div></div><div class="text-right"><p class="text-xs font-extrabold text-slate-800">R$ {compactMoney(month.value)}</p><p class="text-[10px] text-slate-400">{month.count} proposta{month.count === 1 ? '' : 's'}</p></div></div>
+            <div class="grid grid-cols-[42px_minmax(0,1fr)_82px] items-center gap-3"><span class="text-xs font-bold capitalize text-slate-500">{month.label}</span><div class="h-3 overflow-hidden rounded-full bg-slate-100"><div class="h-full w-full origin-left rounded-full bg-indigo-500 transition-transform duration-200 ease-out" style={`transform: scaleX(${Math.max(0, Math.min(1, month.value / maxMonthlyValue))})`}></div></div><div class="text-right"><p class="text-xs font-extrabold text-slate-800">R$ {compactMoney(month.value)}</p><p class="text-[10px] text-slate-400">{month.count} proposta{month.count === 1 ? '' : 's'}</p></div></div>
           {/each}
         </div>
       </section>

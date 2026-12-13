@@ -1,6 +1,7 @@
 <script lang="ts">
   import { currencyInput } from '$lib/currencyInput';
   import { lightDismiss } from './lightDismiss';
+  import { toast } from './toast';
   import { tick } from 'svelte';
   import {
     financeAction,
@@ -45,6 +46,11 @@
   let dialog: HTMLDialogElement;
   let mode: DialogMode = 'plan';
   let error = '', notice = '', busy = false;
+
+  $: if (notice) {
+    toast.success(notice);
+    notice = '';
+  }
 
   // Plan & settle state
   let key = '', index = 0, following = false, description = '', category = '', amount: number | undefined;
@@ -1025,7 +1031,7 @@
   dialog { width: min(95vw, 520px); max-height: 92vh; margin: auto; color: inherit; }
   dialog.wide { width: min(95vw, 720px); }
   dialog:modal { overscroll-behavior: contain; }
-  dialog::backdrop { background: #10163088; overflow: hidden; overscroll-behavior: contain; }
+  dialog::backdrop { overflow: hidden; overscroll-behavior: contain; }
   fieldset, label:not(.choice) { display: grid; gap: .32rem; min-width: 0; }
   fieldset { margin-top: .85rem; gap: .68rem; border: 0; padding: 0; }
   label { font-size: .82rem; font-weight: 650; }

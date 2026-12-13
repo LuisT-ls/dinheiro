@@ -4,6 +4,7 @@
   import { afterNavigate, goto } from '$app/navigation';
   import { onMount } from 'svelte';
   import { getSessionStatus, revokeAccess } from '$lib/auth';
+  import Toaster from '$lib/Toaster.svelte';
   import '../app.css';
 
   const navigation = [
@@ -132,6 +133,8 @@
 {:else}
   <div class="flex min-h-screen items-center justify-center bg-slate-50 text-sm text-slate-500"><span class="animate-pulse">Carregando workspace…</span></div>
 {/if}
+
+<Toaster />
 
 <style lang="postcss">
   :global(.nav-active) {

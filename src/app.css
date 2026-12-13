@@ -8,6 +8,10 @@
   background: #f8fafc;
   font-synthesis: none;
   text-rendering: optimizeLegibility;
+  /* Emil Kowalski / Apple Fluid motion tokens */
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+  --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
 }
 
 html {
@@ -29,6 +33,48 @@ input,
 select,
 textarea {
   font: inherit;
+}
+
+/* Financial typography precision: tabular digits never jitter during live updates or slider drags */
+strong,
+b,
+td,
+th,
+progress,
+input[type="number"],
+input[inputmode="numeric"],
+input[inputmode="decimal"],
+[data-flow],
+.metric-value,
+.free-total,
+.score-ring {
+  font-variant-numeric: tabular-nums;
+}
+
+h1,
+h2,
+h3,
+strong {
+  font-optical-sizing: auto;
+}
+
+/* Tactile press feedback on pointer-down (asymmetric: crisp press, smooth settle) */
+button:not(:disabled) {
+  transition: transform 140ms var(--ease-out), background-color 150ms ease, border-color 150ms ease, color 150ms ease, opacity 150ms ease;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  button:not(:disabled):active {
+    transform: scale(0.97);
+    transition-duration: 90ms;
+  }
+}
+
+/* Gate transform hover lifts to fine pointers so touch devices never get stuck hover states */
+@media (hover: none), (pointer: coarse) {
+  [class*="hover:-translate-y"]:hover {
+    transform: none !important;
+  }
 }
 
 button:focus-visible,
@@ -517,6 +563,115 @@ html.dark dialog button.dialog-close:hover:not(:disabled) {
 dialog button.dialog-close:disabled {
   opacity: 0.4;
   cursor: not-allowed;
+}
+
+/* Top-layer modal dialog transitions (@starting-style + overlay + allow-discrete)
+   Modals intentionally stay centered (transform-origin: center) and never scale from 0. */
+dialog {
+  opacity: 0;
+  transform-origin: center;
+  transition-property: opacity, transform, display, overlay;
+  transition-duration: 200ms;
+  transition-timing-function: var(--ease-out);
+  transition-behavior: allow-discrete;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  dialog {
+    transform: scale(0.96);
+  }
+}
+
+dialog[open]:where(:not([data-closing])) {
+  opacity: 1;
+}
+
+@starting-style {
+  dialog[open]:where(:not([data-closing])) {
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  dialog[open]:where(:not([data-closing])) {
+    transform: scale(1);
+  }
+
+  @starting-style {
+    dialog[open]:where(:not([data-closing])) {
+      transform: scale(0.96);
+    }
+  }
+}
+
+dialog::backdrop {
+  background-color: rgba(15, 23, 42, 0);
+  backdrop-filter: blur(0px);
+  transition-property: background-color, backdrop-filter, display, overlay;
+  transition-duration: 200ms;
+  transition-timing-function: var(--ease-out);
+  transition-behavior: allow-discrete;
+}
+
+dialog[open]:where(:not([data-closing]))::backdrop {
+  background-color: rgba(15, 23, 42, 0.56);
+  backdrop-filter: blur(4px);
+}
+
+@starting-style {
+  dialog[open]:where(:not([data-closing]))::backdrop {
+    background-color: rgba(15, 23, 42, 0);
+    backdrop-filter: blur(0px);
+  }
+}
+
+/* Origin-aware dropdown popovers (<details> action menus) */
+details > .menu,
+details > menu {
+  transform-origin: top right;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  details[open] > .menu,
+  details[open] > menu {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+    transition: opacity 150ms var(--ease-out), transform 150ms var(--ease-out);
+  }
+
+  @starting-style {
+    details[open] > .menu,
+    details[open] > menu {
+      opacity: 0;
+      transform: scale(0.95) translateY(-4px);
+    }
+  }
+}
+
+/* Accessibility: reduced motion keeps gentle opacity/color cues and drops vestibular travel */
+@media (prefers-reduced-motion: reduce) {
+  dialog,
+  dialog::backdrop {
+    transition-duration: 100ms;
+  }
+
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+  }
+}
+
+/* Accessibility: reduced transparency replaces translucent glass with solid surfaces */
+@media (prefers-reduced-transparency: reduce) {
+  dialog::backdrop {
+    backdrop-filter: none !important;
+  }
+
+  header {
+    backdrop-filter: none !important;
+    background-color: var(--card, #ffffff) !important;
+  }
 }
 
 [data-flow="income"] { color: var(--finance-income); }
