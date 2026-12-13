@@ -3,8 +3,10 @@
   import { currencyInput } from '$lib/currencyInput';
   import { financeToday, closedUnpaidInvoices, invoiceReminder } from '$lib/invoiceAlerts';
   import Accounts from '$lib/Accounts.svelte';
+  import Analytics from '$lib/Analytics.svelte';
   import Cards from '$lib/Cards.svelte';
   import Planning from '$lib/Planning.svelte';
+  import Wealth from '$lib/Wealth.svelte';
   import { onMount, tick } from 'svelte';
   import {
     addAccount,
@@ -14,8 +16,10 @@
     editAccount,
     exportFinanceBackup,
     financeAction,
+    getFxRates,
     getLedger,
     getQuotes,
+    parseReceiptOcr,
     parseSmartEntry,
     removeAccountData,
     type AccountType,
@@ -25,18 +29,25 @@
     type CategoryBudget,
     type CategoryRule,
     type CreditCard,
+    type Currency,
+    type DebtItem,
     type EntryScope,
     type FinancialGoal,
+    type FxRatesResponse,
+    type Investment,
     type LedgerEntry,
     type PlanSeries,
     type QuoteResponse,
+    type SinkingFund,
     type SmartEntrySuggestion,
+    type TaxCategory,
   } from '$lib/api';
   import {
     accountBalances,
     accountTypeLabels,
     categoryBreakdown,
     computePosition,
+    DEFAULT_FX_RATES,
     hideValues,
     history,
     labels,
@@ -45,18 +56,23 @@
     purchasesToActivity,
     shiftIsoMonth,
     summary,
+    taxCategoryLabels,
     type ExpenseBasis,
   } from '$lib/finance';
+  import { computeRunway } from '$lib/analytics';
   import { exportJsonBackup, exportStatementCsv, exportStatementPdf } from '$lib/financeExport';
 
-  const sections = ['Visão geral', 'Movimentações', 'Contas', 'Cartões', 'Planejamento'] as const;
+  const sections = ['Visão geral', 'Análises', 'Movimentações', 'Contas', 'Cartões', 'Patrimônio', 'Planejamento'] as const;
   let section: (typeof sections)[number] = 'Visão geral';
   let planningTab: 'Agenda' | 'Limites' | 'Metas' | 'Regras' | 'Conciliação' = 'Agenda';
+  let analyticsTab: 'Sankey' | 'Projeção' | 'DRE' | 'Assinaturas' | 'IRPF' | 'Copiloto' = 'Sankey';
 
   let accounts: BankAccount[] = [], entries: LedgerEntry[] = [];
   let cards: CreditCard[] = [], purchases: CardPurchase[] = [], invoices: CardInvoice[] = [];
   let plans: PlanSeries[] = [], budgets: CategoryBudget[] = [];
   let goals: FinancialGoal[] = [], rules: CategoryRule[] = [];
+  let investments: Investment[] = [], debts: DebtItem[] = [], sinkingFunds: SinkingFund[] = [];
+  let fx: FxRatesResponse | null = null;
   let quotes: QuoteResponse[] = [];
 
   let ready = false, busy = false, error = '', feedback = '', storage: string | undefined;
@@ -80,20 +96,28 @@
   let selectedKeys = new Set<string>();
   let bulkCategory = '', bulkScope: '' | EntryScope = '', bulkKind: '' | 'fixo' | 'variável' = '', bulkTag = '';
 
-  // Smart AI quick entry
+  // Smart AI quick entry & Receipt OCR
   let smartText = '', smartBusy = false, smartError = '';
   let smartPreview: SmartEntrySuggestion | null = null;
+  let ocrInput: HTMLInputElement;
+  let ocrBusy = false;
 
   // Dialog & form state
   let cardsPanel: Cards;
   let creditAccount = '', selectedCard = '';
   let day = today, account = '', destination = '', description = '', name = '';
   let accountType: AccountType = 'checking';
+  let accountCurrency: Currency = 'BRL';
   let opening: number | undefined = 0, amount: number | undefined;
   let kind: LedgerEntry['kind'] = 'entrada';
   let paymentMethod: 'debit' | 'credit' = 'debit', expenseCard = '', purchaseRequest = '';
   let expenseInstallments = 1;
   let category = '', scope: EntryScope = 'pessoal', tagsInput = '', notes = '';
+  let merchant = '', entryCurrency: Currency = 'BRL';
+  let useSplits = false;
+  let splitRows: { category: string; amount: number | undefined; description: string }[] = [];
+  let reimbursableAmount: number | undefined, reimbursed = false, reimbursedBy = '';
+  let taxDeductible = false, taxCategory: TaxCategory = 'saude', providerDoc = '';
   let editing: LedgerEntry | undefined;
   let selected: BankAccount | undefined;
   let deletingEntry: LedgerEntry | undefined;
@@ -138,8 +162,12 @@
   $: netResult = totals.entrada - expenses;
   $: savingsRate = totals.entrada > 0 ? Math.round((netResult / totals.entrada) * 100) : null;
 
+  $: fxRates = fx?.rates ?? DEFAULT_FX_RATES;
   $: balances = accountBalances(accounts, entries);
-  $: position = computePosition({ accounts, balances, plans, invoices, period });
+  $: position = computePosition({ accounts, balances, plans, invoices, period, investments, debts, entries, purchases, fxRates });
+  $: runwayInfo = computeRunway(position.liquidBalance + position.reserveBalance, activity, today);
+  $: splitAllocatedCents = splitRows.reduce((s, r) => s + Math.round((r.amount || 0) * 100), 0);
+  $: splitRemainingCents = Math.round((amount || 0) * 100) - splitAllocatedCents;
   $: chart = history(entries, purchases, period, expenseBasis);
   $: peak = Math.max(1, ...chart.flatMap((m) => [m.income, m.expenses]));
   $: categories = categoryBreakdown(monthly, prevMonthly);
@@ -342,6 +370,9 @@
       invoices = data.invoices || [];
       goals = data.goals || [];
       rules = data.rules || [];
+      investments = data.investments || [];
+      debts = data.debts || [];
+      sinkingFunds = data.sinking_funds || [];
       ready = true;
       lastLoadedAt = Date.now();
     } catch (reason) {
@@ -359,9 +390,18 @@
     }
   }
 
+  async function loadFxQuietly() {
+    try {
+      fx = await getFxRates();
+    } catch {
+      fx = null;
+    }
+  }
+
   onMount(() => {
     void load();
     void loadQuotesQuietly();
+    void loadFxQuietly();
     // Smart refresh: only reload on tab return if stale (> 5 minutes) instead of polling every 60s.
     const onVisibility = () => {
       today = financeToday();
@@ -468,13 +508,62 @@
     if (active.length) await cardsPanel.registerPayment(invoice);
   }
 
+  async function handleReceiptOcr() {
+    const file = ocrInput?.files?.[0];
+    if (!file || ocrBusy) return;
+    ocrBusy = true;
+    smartError = '';
+    try {
+      if (file.size > 4_000_000) throw new Error('Envie imagem ou PDF de até 4 MB.');
+      const buffer = await file.arrayBuffer();
+      const bytes = new Uint8Array(buffer);
+      let binary = '';
+      for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+      const data_base64 = btoa(binary);
+      const extracted = await parseReceiptOcr({ mime_type: file.type || 'image/jpeg', data_base64, filename: file.name });
+      await openForm('entry');
+      kind = extracted.kind;
+      paymentMethod = extracted.kind === 'entrada' ? 'debit' : extracted.method;
+      account = extracted.account || active[0]?.id || '';
+      expenseCard = extracted.card || cards[0]?.id || '';
+      expenseInstallments = extracted.installments || 1;
+      category = extracted.category || '';
+      amount = extracted.amount ? extracted.amount / 100 : undefined;
+      day = extracted.day || today;
+      description = extracted.description || '';
+      merchant = extracted.merchant || '';
+      notes = extracted.notes || '';
+      taxDeductible = Boolean(extracted.tax_deductible);
+      if (extracted.tax_category) taxCategory = extracted.tax_category;
+      providerDoc = extracted.provider_doc || '';
+      feedback = 'Comprovante lido! Confira os campos e salve.';
+    } catch (e) {
+      smartError = e instanceof Error ? e.message : 'Falha ao ler comprovante.';
+    } finally {
+      ocrBusy = false;
+      if (ocrInput) ocrInput.value = '';
+    }
+  }
+
+  function addSplitRow() {
+    const rem = Math.max(0, splitRemainingCents) / 100;
+    splitRows = [...splitRows, { category: category || 'Alimentação', amount: rem > 0 ? rem : undefined, description: '' }];
+  }
+
+  function removeSplitRow(idx: number) {
+    splitRows = splitRows.filter((_, i) => i !== idx);
+  }
+
   async function openForm(next: Form, target?: BankAccount, entry?: LedgerEntry) {
     form = next;
     formError = '';
     feedback = '';
     name = '';
     accountType = 'checking';
+    accountCurrency = 'BRL';
     description = '';
+    merchant = '';
+    entryCurrency = 'BRL';
     opening = 0;
     amount = undefined;
     kind = 'entrada';
@@ -489,11 +578,20 @@
     scope = 'pessoal';
     tagsInput = '';
     notes = '';
+    useSplits = false;
+    splitRows = [];
+    reimbursableAmount = undefined;
+    reimbursed = false;
+    reimbursedBy = '';
+    taxDeductible = false;
+    taxCategory = 'saude';
+    providerDoc = '';
     selected = target;
     account = active.find((a) => a.id === filterAccount)?.id || active[0]?.id || '';
 
     if (entry && next !== 'delete_entry') {
       const originalPurchase = entry.card ? purchases.find((p) => p.id === entry.id) : undefined;
+      const src = originalPurchase || entry;
       paymentMethod = entry.card ? 'credit' : 'debit';
       expenseCard = entry.card || expenseCard;
       expenseInstallments = originalPurchase?.installments || 1;
@@ -503,20 +601,63 @@
       day = originalPurchase?.day || entry.day;
       kind = entry.kind;
       description = entry.description;
+      merchant = src.merchant || '';
+      entryCurrency = src.currency || 'BRL';
       destination = entry.destination || '';
       amount = (originalPurchase?.amount ?? entry.originalAmount ?? entry.amount) / 100;
       category = entry.category || '';
       scope = entry.scope || 'pessoal';
       tagsInput = (entry.tags || []).join(', ');
       notes = entry.notes || '';
+      if (src.splits && src.splits.length > 0) {
+        useSplits = true;
+        splitRows = src.splits.map((s) => ({ category: s.category, amount: s.amount / 100, description: s.description || '' }));
+      }
+      reimbursableAmount = src.reimbursable ? src.reimbursable / 100 : undefined;
+      reimbursed = Boolean(src.reimbursed);
+      reimbursedBy = src.reimbursed_by || '';
+      taxDeductible = Boolean(src.tax_deductible);
+      taxCategory = src.tax_category || 'saude';
+      providerDoc = src.provider_doc || '';
     }
     if (target) {
       name = target.name;
       opening = target.opening / 100;
       accountType = target.type || 'checking';
+      accountCurrency = target.currency || 'BRL';
     }
     await tick();
     dialog.showModal();
+  }
+
+  function buildAdvancedPayload(totalCents: number) {
+    const cleanSplits = useSplits
+      ? splitRows
+          .filter((r) => r.category.trim() && r.amount && r.amount > 0)
+          .map((r) => ({ category: r.category.trim(), amount: Math.round((r.amount || 0) * 100), ...(r.description.trim() ? { description: r.description.trim() } : {}) }))
+      : [];
+    if (useSplits && cleanSplits.length > 0) {
+      const sum = cleanSplits.reduce((s, r) => s + r.amount, 0);
+      if (sum !== totalCents) {
+        throw new Error(`A soma da divisão (${money(sum)}) precisa ser igual ao valor total (${money(totalCents)}).`);
+      }
+    }
+    const reimbCents = reimbursableAmount && reimbursableAmount > 0 ? Math.round(reimbursableAmount * 100) : null;
+    const isForeign = entryCurrency !== 'BRL';
+    const fxRate = isForeign ? fxRates[entryCurrency] : null;
+    return {
+      merchant: merchant.trim() || null,
+      splits: cleanSplits,
+      reimbursable: reimbCents,
+      reimbursed: reimbCents ? reimbursed : false,
+      reimbursed_by: reimbCents && reimbursedBy.trim() ? reimbursedBy.trim() : null,
+      tax_deductible: taxDeductible,
+      tax_category: taxDeductible ? taxCategory : null,
+      provider_doc: taxDeductible && providerDoc.trim() ? providerDoc.trim() : null,
+      currency: entryCurrency,
+      original_currency_amount: isForeign ? totalCents : null,
+      fx_rate: fxRate,
+    };
   }
 
   async function save() {
@@ -534,8 +675,8 @@
         }
         await load();
       } else if (form === 'edit' && selected) {
-        const updated = { ...selected, name: name.trim(), opening: Math.round((opening ?? 0) * 100), type: accountType };
-        await editAccount(selected.id, { name: updated.name, opening: updated.opening, archived: updated.archived, type: updated.type });
+        const updated = { ...selected, name: name.trim(), opening: Math.round((opening ?? 0) * 100), type: accountType, currency: accountCurrency };
+        await editAccount(selected.id, { name: updated.name, opening: updated.opening, archived: updated.archived, type: updated.type, currency: updated.currency });
         accounts = accounts.map((a) => (a.id === updated.id ? updated : a));
         feedback = 'Conta atualizada.';
       } else if ((form === 'clear' || form === 'delete') && selected) {
@@ -550,10 +691,13 @@
         }
         feedback = form === 'clear' ? 'Movimentações removidas.' : 'Conta excluída.';
       } else if (form === 'account') {
-        const created = await addAccount({ name: name.trim(), opening: Math.round((opening ?? 0) * 100), type: accountType });
+        const created = await addAccount({ name: name.trim(), opening: Math.round((opening ?? 0) * 100), type: accountType, currency: accountCurrency });
         accounts = [...accounts, created];
         feedback = 'Conta cadastrada.';
       } else if (form === 'entry' && editing && (kind === 'fixo' || kind === 'variável')) {
+        const totalCents = Math.round((amount ?? 0) * 100);
+        const adv = buildAdvancedPayload(totalCents);
+        const finalCents = entryCurrency !== 'BRL' ? Math.round(totalCents * fxRates[entryCurrency]) : totalCents;
         await financeAction(
           'cards/expenses/' + editing.id,
           {
@@ -565,11 +709,13 @@
             category: category.trim() || 'Sem categoria',
             day,
             kind,
-            amount: Math.round((amount ?? 0) * 100),
+            amount: finalCents,
             installments: expenseInstallments,
             scope,
             tags: parseTagsInput(tagsInput),
             notes: notes.trim() || null,
+            ...adv,
+            ...(entryCurrency !== 'BRL' ? { splits: [] } : {}),
           },
           'PUT',
         );
@@ -577,33 +723,41 @@
         month = day.slice(0, 7);
         feedback = 'Lançamento atualizado.';
       } else if (form === 'entry' && !editing && kind !== 'entrada' && paymentMethod === 'credit') {
+        const totalCents = Math.round((amount ?? 0) * 100);
+        const adv = buildAdvancedPayload(totalCents);
+        const finalCents = entryCurrency !== 'BRL' ? Math.round(totalCents * fxRates[entryCurrency]) : totalCents;
         await financeAction('cards/' + expenseCard + '/purchases', {
           request_id: purchaseRequest,
           description: description.trim(),
           category: category.trim() || 'Sem categoria',
           day,
           kind,
-          amount: Math.round((amount ?? 0) * 100),
+          amount: finalCents,
           installments: expenseInstallments,
           scope,
           tags: parseTagsInput(tagsInput),
           notes: notes.trim() || null,
+          ...adv,
+          ...(entryCurrency !== 'BRL' ? { splits: [] } : {}),
         });
         await load();
         month = day.slice(0, 7);
         feedback = expenseInstallments > 1 ? `Compra em ${expenseInstallments}x registrada nas faturas.` : 'Gasto registrado na fatura do cartão.';
       } else {
         const transfer = form === 'transfer';
+        const totalCents = Math.round((amount ?? 0) * 100);
+        const adv = transfer ? {} : buildAdvancedPayload(totalCents);
         const payload = {
           category: category.trim() || 'Sem categoria',
           account,
           day,
           description: description.trim() || 'Transferência entre contas',
           kind: transfer ? ('transferência' as const) : kind,
-          amount: Math.round((amount ?? 0) * 100),
+          amount: totalCents,
           scope,
           tags: parseTagsInput(tagsInput),
           notes: notes.trim() || null,
+          ...adv,
           ...(transfer ? { destination } : {}),
         };
         const created = editing ? await financeAction<LedgerEntry>('entries/' + editing.id, payload, 'PUT') : await addEntry(payload);
@@ -730,6 +884,10 @@
             <button type="submit" class="primary" disabled={smartBusy || smartText.trim().length < 2}>
               {smartBusy ? 'Interpretando…' : '✨ Interpretar'}
             </button>
+            <label class="ocr-btn" title="Ler comprovante Pix, cupom fiscal ou boleto (imagem ou PDF)">
+              <span>{ocrBusy ? 'Lendo…' : '📷 Comprovante/PDF'}</span>
+              <input type="file" accept="image/jpeg,image/png,image/webp,application/pdf" bind:this={ocrInput} on:change={handleReceiptOcr} disabled={ocrBusy} class="sr-only" />
+            </label>
           </form>
           {#if smartError}<small class="error-text" role="alert">{smartError}</small>{/if}
           {#if smartPreview}
@@ -828,9 +986,12 @@
             <strong>{money(position.totalActiveBalance, $hideValues)}</strong>
             <small>
               Livre: {money(position.liquidBalance, $hideValues)}
-              {#if position.reserveBalance > 0} · Reservas: {money(position.reserveBalance, $hideValues)}{/if}
+              {#if position.reserveBalance + position.investmentsTotal > 0} · Investido/Reserva: {money(position.reserveBalance + position.investmentsTotal, $hideValues)}{/if}
             </small>
-            <small class="networth-line">Patrimônio líquido: <b>{money(position.netWorth, $hideValues)}</b></small>
+            <small class="networth-line">
+              Patrimônio líquido: <b>{money(position.netWorth, $hideValues)}</b>
+              {#if runwayInfo.months !== null} · Runway: <b>{runwayInfo.months.toFixed(1)}m</b>{/if}
+            </small>
           </article>
           <article>
             <p><i class="income-icon">↙</i> Entradas</p>
@@ -864,14 +1025,17 @@
             <div><small>+ A receber no mês</small><b data-flow="income">{money(position.pendingIncomeMonth, $hideValues)}</b></div>
             <div><small>− A pagar (débito)</small><b data-flow="expense">{money(position.pendingDebitExpensesMonth, $hideValues)}</b></div>
             <div><small>− Faturas do mês</small><b data-flow="expense">{money(position.unpaidInvoicesMonth, $hideValues)}</b></div>
+            {#if position.pendingReimbursements > 0}
+              <div><small>Reembolsos a receber</small><b data-flow="income">{money(position.pendingReimbursements, $hideValues)}</b></div>
+            {/if}
           </div>
         </section>
 
         <div class="quick-actions">
           <button type="button" data-flow="expense" on:click={() => quickEntry('variável')}><span>↗</span> Registrar gasto</button>
           <button type="button" data-flow="income" on:click={() => quickEntry('entrada')}><span>↙</span> Registrar entrada</button>
-          <button type="button" disabled={active.length < 2} on:click={() => openForm('transfer')}><span>⇄</span> Transferir</button>
-          <button type="button" on:click={() => { planningTab = 'Agenda'; void navigate('Planejamento'); }}><span>◷</span> Planejar o mês</button>
+          <button type="button" on:click={() => { analyticsTab = 'Sankey'; void navigate('Análises'); }}><span>⇶</span> Ver Sankey & DRE</button>
+          <button type="button" on:click={() => { analyticsTab = 'Copiloto'; void navigate('Análises'); }}><span>✨</span> Copiloto IA</button>
         </div>
 
         <div class="analysis-grid">
@@ -1003,12 +1167,47 @@
         </div>
       {/if}
 
+      {#if section === 'Análises'}
+        <Analytics
+          {accounts}
+          {entries}
+          {purchases}
+          {activity}
+          {plans}
+          {invoices}
+          {cards}
+          {investments}
+          {debts}
+          {fxRates}
+          liquidBalance={position.liquidBalance}
+          reserveBalance={position.reserveBalance}
+          {period}
+          {today}
+          initialTab={analyticsTab}
+        />
+      {/if}
+
+      {#if section === 'Patrimônio'}
+        <Wealth
+          {accounts}
+          {investments}
+          {debts}
+          {sinkingFunds}
+          {fx}
+          netWorth={position.netWorth}
+          avgMonthlyBurn={runwayInfo.avgMonthlyBurn}
+          {today}
+          {load}
+        />
+      {/if}
+
       {#if section === 'Contas'}
         <Accounts
           {accounts}
           {cards}
           {invoices}
           {balances}
+          {fxRates}
           {busy}
           {today}
           {load}
@@ -1204,6 +1403,9 @@
                           </button>
                         {/if}
                         {#if e.scope === 'profissional'}<span class="pill scope-pro">Profissional</span>{/if}
+                        {#if e.splits?.length}<span class="pill">Dividido ({e.splits.length}x)</span>{/if}
+                        {#if e.reimbursable}<span class="pill">{e.reimbursed ? 'Reembolsado ✓' : `A reembolsar ${money(e.reimbursable, $hideValues)}`}</span>{/if}
+                        {#if e.tax_deductible}<span class="pill scope-pro">IRPF</span>{/if}
                         {#each e.tags || [] as t}<span class="pill">#{t}</span>{/each}
                       </div>
                       <small>
@@ -1272,14 +1474,24 @@
         <p>Esta ação é permanente.</p>
       {:else if form === 'account' || form === 'edit'}
         <label>Nome da conta<input required maxlength="80" bind:value={name} placeholder="Ex. Nubank, Reserva, Carteira" /></label>
-        <label>
-          Tipo da conta
-          <select bind:value={accountType}>
-            {#each Object.entries(accountTypeLabels) as [key, label]}
-              <option value={key}>{label}</option>
-            {/each}
-          </select>
-        </label>
+        <div class="two-col">
+          <label>
+            Tipo da conta
+            <select bind:value={accountType}>
+              {#each Object.entries(accountTypeLabels) as [key, label]}
+                <option value={key}>{label}</option>
+              {/each}
+            </select>
+          </label>
+          <label>
+            Moeda
+            <select bind:value={accountCurrency}>
+              <option value="BRL">BRL (R$)</option>
+              <option value="USD">USD ($)</option>
+              <option value="EUR">EUR (€)</option>
+            </select>
+          </label>
+        </div>
         <small>Contas do tipo Reserva ou Investimentos entram no Patrimônio Líquido sem inflar o "saldo livre para gastar".</small>
         <label>Saldo inicial (R$)<input required type="text" inputmode="decimal" placeholder="R$ 0,00" use:currencyInput={{ value: opening, change: (v) => (opening = v), min: -999999999.99, max: 999999999.99 }} /></label>
       {:else}
@@ -1330,10 +1542,26 @@
         {#if form !== 'transfer'}
           <label>Categoria<input maxlength="60" list="finance-categories" bind:value={category} placeholder="Ex. Alimentação" /></label>
         {/if}
-        <label>Valor (R$)<input required type="text" inputmode="numeric" placeholder="R$ 0,00" use:currencyInput={{ value: amount, change: (v) => (amount = v), min: .01, max: 999999999.99 }} /></label>
+        <div class="two-col">
+          <label>Valor ({entryCurrency})<input required type="text" inputmode="numeric" placeholder="0,00" use:currencyInput={{ value: amount, change: (v) => (amount = v), min: .01, max: 999999999.99 }} /></label>
+          {#if form !== 'transfer'}
+            <label>
+              Moeda
+              <select bind:value={entryCurrency}>
+                <option value="BRL">BRL (R$)</option>
+                <option value="USD">USD ($ · R$ {fxRates.USD.toFixed(2)})</option>
+                <option value="EUR">EUR (€ · R$ {fxRates.EUR.toFixed(2)})</option>
+              </select>
+            </label>
+          {/if}
+        </div>
+        {#if entryCurrency !== 'BRL' && amount && amount > 0}
+          <small>Conversão estimada: <b>{money(Math.round(amount * 100 * fxRates[entryCurrency]))}</b></small>
+        {/if}
         <label>Data<input type="date" max={paymentMethod === 'credit' ? today : undefined} required bind:value={day} /></label>
         <label>Descrição {form === 'transfer' ? '(opcional)' : ''}<input required={form !== 'transfer'} maxlength="160" bind:value={description} /></label>
         {#if form !== 'transfer'}
+          <label>Estabelecimento / Favorecido (opcional)<input maxlength="80" bind:value={merchant} placeholder="Ex. iFood, Mercado Extra, Dr. Silva" /></label>
           <div class="two-col">
             <label>
               Escopo
@@ -1345,6 +1573,56 @@
             <label>Tags (vírgula)<input maxlength="120" bind:value={tagsInput} placeholder="viagem, trabalho" /></label>
           </div>
           <label>Observações (opcional)<input maxlength="500" bind:value={notes} placeholder="Anotação, nº nota, cliente…" /></label>
+
+          {#if kind !== 'entrada'}
+            <details class="advanced-box">
+              <summary>Opções avançadas · Divisão de categorias, Reembolso e IRPF</summary>
+              <div class="advanced-body">
+                <label class="choice">
+                  <input type="checkbox" bind:checked={useSplits} on:change={() => { if (useSplits && !splitRows.length) addSplitRow(); }} />
+                  Dividir em múltiplas categorias (Split)
+                </label>
+                {#if useSplits}
+                  <div class="splits-editor">
+                    {#each splitRows as sr, idx}
+                      <div class="split-line">
+                        <input list="finance-categories" placeholder="Categoria" bind:value={sr.category} />
+                        <input type="text" inputmode="numeric" placeholder="R$ 0,00" use:currencyInput={{ value: sr.amount, change: (v) => (sr.amount = v), min: .01, max: 999999999.99 }} />
+                        <button type="button" class="mini danger-ghost" on:click={() => removeSplitRow(idx)}>✕</button>
+                      </div>
+                    {/each}
+                    <div class="split-foot">
+                      <button type="button" class="mini" on:click={addSplitRow}>＋ Categoria</button>
+                      <small data-flow={splitRemainingCents === 0 ? 'income' : 'expense'}>
+                        {splitRemainingCents === 0 ? 'Soma exata ✓' : `Diferença: ${money(splitRemainingCents)}`}
+                      </small>
+                    </div>
+                  </div>
+                {/if}
+
+                <div class="two-col">
+                  <label>Valor reembolsável por terceiros (R$)<input type="text" inputmode="numeric" placeholder="R$ 0,00" use:currencyInput={{ value: reimbursableAmount, change: (v) => (reimbursableAmount = v), min: 0, max: 999999999.99 }} /></label>
+                  <label>Quem vai reembolsar<input maxlength="80" bind:value={reimbursedBy} placeholder="Ex. Amigo, Empresa" /></label>
+                </div>
+                {#if reimbursableAmount && reimbursableAmount > 0}
+                  <label class="choice"><input type="checkbox" bind:checked={reimbursed} /> Reembolso já recebido</label>
+                {/if}
+
+                <label class="choice"><input type="checkbox" bind:checked={taxDeductible} /> Dedutível no IRPF Brasil</label>
+                {#if taxDeductible}
+                  <div class="two-col">
+                    <label>
+                      Ficha IRPF
+                      <select bind:value={taxCategory}>
+                        {#each Object.entries(taxCategoryLabels) as [tk, tl]}<option value={tk}>{tl}</option>{/each}
+                      </select>
+                    </label>
+                    <label>CPF / CNPJ do prestador<input maxlength="32" bind:value={providerDoc} placeholder="00.000.000/0001-00" /></label>
+                  </div>
+                {/if}
+              </div>
+            </details>
+          {/if}
         {/if}
         {#if form === 'transfer' && amount && amount > 0}
           <div class="preview">
@@ -1390,7 +1668,7 @@
   .invoice-alert { display: flex; align-items: center; gap: 1rem; flex-wrap: wrap; border-top: 1px solid var(--line); padding: .85rem 0; }
   .invoice-alert > div { flex: 1; min-width: min(100%, 240px); }
 
-  .finance-app { --card: #fff; --line: #e0e5ed; --soft: #f6f7fb; --muted: #5e6b80; }
+  .finance-app { --card: #fff; --line: #e0e5ed; --soft: #f6f7fb; --muted: #5e6b80; max-width: 100%; overflow-x: clip; }
   .page-heading { padding-bottom: 1.25rem; }
   .month-nav { display: inline-flex; align-items: center; gap: .3rem; }
   .section-nav { display: flex; gap: .3rem; overflow-x: auto; border-bottom: 1px solid var(--line); margin-bottom: 1.25rem; }
@@ -1403,8 +1681,17 @@
   .error-text { color: var(--finance-expense); margin-top: .4rem; }
 
   .smart-bar { background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: .85rem 1rem; margin-bottom: 1.15rem; }
-  .smart-form { display: flex; gap: .6rem; flex-wrap: wrap; }
-  .smart-form input { flex: 1; min-width: min(100%, 260px); }
+  .smart-form { display: flex; gap: .6rem; flex-wrap: wrap; align-items: center; }
+  .smart-form > input[type="text"] { flex: 1; min-width: min(100%, 240px); }
+  .ocr-btn { position: relative; overflow: hidden; display: inline-flex; align-items: center; gap: .35rem; padding: .54rem .78rem; border: 1px solid var(--line); border-radius: 9px; background: var(--soft); font-size: .82rem; font-weight: 650; cursor: pointer; }
+  .ocr-btn input.sr-only { position: absolute; width: 1px; height: 1px; min-width: 0; padding: 0; margin: -1px; border: 0; overflow: hidden; clip-path: inset(50%); }
+  .advanced-box { border: 1px solid var(--line); border-radius: 10px; padding: .65rem .8rem; background: var(--soft); }
+  .advanced-box summary { cursor: pointer; font-size: .82rem; font-weight: 700; }
+  .advanced-body { display: grid; gap: .7rem; margin-top: .75rem; }
+  .choice { display: flex; align-items: center; gap: .5rem; font-weight: 600; font-size: .82rem; }
+  .splits-editor { display: grid; gap: .45rem; }
+  .split-line { display: grid; grid-template-columns: 1fr 120px auto; gap: .4rem; align-items: center; }
+  .split-foot { display: flex; align-items: center; justify-content: space-between; gap: .5rem; }
   .smart-preview { margin-top: .85rem; padding-top: .85rem; border-top: 1px solid var(--line); display: flex; align-items: center; justify-content: space-between; gap: .8rem; flex-wrap: wrap; }
   .smart-tags, .smart-actions { display: flex; align-items: center; gap: .45rem; flex-wrap: wrap; }
 
@@ -1500,7 +1787,7 @@
   .income-icon { background: var(--finance-income-soft); color: var(--finance-income); }
   .expense-icon { background: var(--finance-expense-soft); color: var(--finance-expense); }
   .purple { background: #ece8ff; color: #523b91; }
-  button, input, select { background: var(--card, #fff); color: inherit; border: 1px solid var(--line, #cbd3df); border-radius: 9px; padding: .54rem .78rem; font-size: .84rem; }
+  button, input:not(.sr-only), select { background: var(--card, #fff); color: inherit; border: 1px solid var(--line, #cbd3df); border-radius: 9px; padding: .54rem .78rem; font-size: .84rem; }
   button { font-weight: 650; cursor: pointer; }
   button:hover:not(:disabled), button[aria-pressed=true] { border-color: #7771d9; }
   button:disabled { opacity: .48; cursor: not-allowed; }
@@ -1525,13 +1812,13 @@
   dialog { width: min(94vw, 480px); max-height: 90vh; margin: auto; color: inherit; }
   dialog:modal { overscroll-behavior: contain; }
   dialog::backdrop { background: #10163088; overflow: hidden; overscroll-behavior: contain; }
-  fieldset, label { display: grid; gap: .4rem; }
+  fieldset, label:not(.ocr-btn):not(.choice):not(.sr-only) { display: grid; gap: .4rem; }
   fieldset { gap: .85rem; margin-top: 1rem; border: 0; padding: 0; }
   label { font-size: .84rem; font-weight: 650; }
   :global(html.dark) .over { color: #b9b8ed; }
   @media (min-width: 900px) {
-    .analysis-grid { grid-template-columns: 1.25fr 1fr; }
-    .bottom-grid { grid-template-columns: 1.2fr 1fr; }
+    .analysis-grid { grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); }
+    .bottom-grid { grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); }
   }
   @media (max-width: 640px) {
     .quick-actions { grid-template-columns: 1fr 1fr; }

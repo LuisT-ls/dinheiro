@@ -275,6 +275,15 @@ _KEYWORD_CATEGORIES: tuple[tuple[tuple[str, ...], str, Literal["entrada", "fixo"
 )
 
 
+def _parse_brl_number(raw: str) -> float:
+    cleaned = raw.strip()
+    if "," in cleaned:
+        cleaned = cleaned.replace(".", "").replace(",", ".")
+    elif re.fullmatch(r"\d{1,3}(?:\.\d{3})+", cleaned):
+        cleaned = cleaned.replace(".", "")
+    return float(cleaned)
+
+
 def _fallback_parse_finance_entry(
     text: str,
     accounts: list[dict],
@@ -329,11 +338,8 @@ def _fallback_parse_finance_entry(
         flags=re.I,
     )
     if amount_match:
-        num = amount_match.group(1)
-        if "," in num:
-            num = num.replace(".", "").replace(",", ".")
         try:
-            cents = round(float(num) * 100)
+            cents = round(_parse_brl_number(amount_match.group(1)) * 100)
             if cents > 0:
                 amount = cents
                 working = working[:amount_match.start()] + " " + working[amount_match.end():]
@@ -511,3 +517,318 @@ Texto do usuário:
     except Exception:
         logger.exception("Falha ao interpretar lançamento com Gemini; usando fallback local.")
         return fallback
+
+
+class ReceiptExtraction(BaseModel):
+    description: str = Field(min_length=1, max_length=160)
+    merchant: str | None = Field(default=None, max_length=80)
+    amount: int | None = Field(default=None, ge=1)
+    day: str
+    kind: Literal["entrada", "fixo", "variável"] = "variável"
+    method: Literal["debit", "credit"] = "debit"
+    category: str = Field(default="Sem categoria", min_length=1, max_length=60)
+    installments: int = Field(default=1, ge=1, le=48)
+    provider_doc: str | None = Field(default=None, max_length=32)
+    tax_deductible: bool = False
+    tax_category: Literal["saude", "educacao", "previdencia", "livro_caixa", "dependente", "outros"] | None = None
+    notes: str | None = Field(default=None, max_length=400)
+    account: str | None = None
+    card: str | None = None
+
+
+def interpretar_comprovante_multimodal(
+    raw_bytes: bytes,
+    mime_type: str,
+    accounts: list[dict],
+    cards: list[dict],
+    categories: list[str],
+    today: str,
+) -> dict:
+    """Extract financial transaction details from a receipt image or PDF via Gemini multimodal."""
+    if client is None or types is None:
+        raise RuntimeError(
+            "Configure a variável GEMINI_API_KEY no backend para habilitar a leitura automática (OCR) de comprovantes e boletos."
+        )
+
+    prompt = f"""Analise esta imagem ou PDF de comprovante financeiro brasileiro (Pix, nota/cupom fiscal, fatura ou boleto).
+Extraia os dados do lançamento em JSON seguindo exatamente o schema.
+Data de hoje: {today}.
+Categorias sugeridas: {json.dumps(categories, ensure_ascii=False)}.
+
+Regras:
+- amount em CENTAVOS (ex: R$ 149,90 -> 14990). Se ilegível, null.
+- day no formato YYYY-MM-DD (data do pagamento/emissão; se boleto a vencer, use a data de vencimento).
+- merchant: nome limpo do estabelecimento, médico, escola ou recebedor.
+- description: resumo curto e claro do gasto ou recebimento.
+- kind: "entrada" se for comprovante de recebimento, "fixo" para contas recorrentes/boletos mensais, senão "variável".
+- method: "credit" se mencionar cartão de crédito/parcelado, senão "debit".
+- provider_doc: CPF ou CNPJ do estabelecimento/prestador se visível.
+- tax_deductible: true se for despesa médica, odontológica, hospitalar, exame, psicologia, educação regular ou previdência PGBL; preencha tax_category adequadamente.
+"""
+    part = types.Part.from_bytes(data=raw_bytes, mime_type=mime_type)
+    response = client.models.generate_content(
+        model=GEMINI_MODEL,
+        contents=[part, prompt],
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            response_schema=ReceiptExtraction,
+            temperature=0.1,
+        ),
+    )
+    parsed = getattr(response, "parsed", None)
+    if parsed is None:
+        text = getattr(response, "text", None)
+        if not text:
+            raise ValueError("Não foi possível extrair dados do comprovante.")
+        parsed = ReceiptExtraction.model_validate_json(text)
+    elif not isinstance(parsed, ReceiptExtraction):
+        parsed = ReceiptExtraction.model_validate(parsed)
+
+    res = parsed.model_dump(mode="json")
+    if res["method"] == "credit" and cards:
+        res["card"] = cards[0]["id"]
+    elif accounts:
+        res["account"] = accounts[0]["id"]
+    return res
+
+
+def _brl(cents: int) -> str:
+    sign = "-" if cents < 0 else ""
+    val = abs(cents) / 100
+    formatted = f"{val:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+    return f"{sign}R$ {formatted}"
+
+
+def _build_ledger_digest(ledger_data: dict, today: str) -> dict:
+    accounts = [a for a in ledger_data.get("accounts", []) if not a.get("archived")]
+    entries = ledger_data.get("entries", [])
+    purchases = ledger_data.get("purchases", [])
+    invoices = ledger_data.get("invoices", [])
+    plans = ledger_data.get("plans", [])
+    goals = [g for g in ledger_data.get("goals", []) if not g.get("archived")]
+    investments = ledger_data.get("investments", [])
+    debts = ledger_data.get("debts", [])
+
+    balances = {a["id"]: int(a.get("opening", 0)) for a in accounts}
+    for e in entries:
+        acc = e.get("account")
+        if acc in balances:
+            balances[acc] += e["amount"] if e["kind"] == "entrada" else -e["amount"]
+        if e.get("kind") == "transferência" and e.get("destination") in balances:
+            balances[e["destination"]] += e["amount"]
+
+    liquid = sum(balances[a["id"]] for a in accounts if a.get("type", "checking") not in ("savings", "investment"))
+    reserves = sum(balances[a["id"]] for a in accounts if a.get("type") in ("savings", "investment"))
+    invested_total = sum(round(float(i.get("quantity", 0)) * int(i.get("current_price", 0))) for i in investments)
+    open_invoices = sum(int(i.get("amount", 0)) for i in invoices if not i.get("paid"))
+    total_debts = sum(int(d.get("balance", 0)) for d in debts)
+    net_worth = liquid + reserves + invested_total - open_invoices - total_debts
+
+    month = today[:7]
+    all_tx = [
+        *[e for e in entries if not e.get("invoice") and e.get("kind") != "transferência"],
+        *purchases,
+    ]
+    month_tx = [t for t in all_tx if str(t.get("day", "")).startswith(month)]
+    month_income = sum(int(t["amount"]) for t in month_tx if t.get("kind") == "entrada")
+    month_expenses = sum(
+        max(0, int(t["amount"]) - int(t.get("reimbursable") or 0))
+        for t in month_tx
+        if t.get("kind") in ("fixo", "variável")
+    )
+
+    by_cat: dict[str, int] = {}
+    by_merchant: dict[str, int] = {}
+    for t in all_tx:
+        if t.get("kind") not in ("fixo", "variável"):
+            continue
+        amt = max(0, int(t["amount"]) - int(t.get("reimbursable") or 0))
+        if t.get("splits"):
+            for sp in t["splits"]:
+                c = sp.get("category") or "Sem categoria"
+                by_cat[c] = by_cat.get(c, 0) + int(sp.get("amount", 0))
+        else:
+            c = t.get("category") or "Sem categoria"
+            by_cat[c] = by_cat.get(c, 0) + amt
+        m = (t.get("merchant") or t.get("description") or "").strip()[:40]
+        if m:
+            by_merchant[m] = by_merchant.get(m, 0) + amt
+
+    pending_in = sum(
+        int(r["amount"])
+        for p in plans
+        for r in p.get("rows", [])
+        if not r.get("settled") and r.get("kind") == "entrada" and str(r.get("day", ""))[:7] <= month
+    )
+    pending_out = sum(
+        int(r["amount"])
+        for p in plans
+        for r in p.get("rows", [])
+        if not r.get("settled") and r.get("kind") != "entrada" and r.get("method") != "credit" and str(r.get("day", ""))[:7] <= month
+    )
+    unpaid_inv_month = sum(int(i["amount"]) for i in invoices if not i.get("paid") and str(i.get("due", ""))[:7] <= month)
+    free_projected = liquid + pending_in - pending_out - unpaid_inv_month
+
+    return {
+        "today": today,
+        "month": month,
+        "liquid_balance": liquid,
+        "reserve_balance": reserves,
+        "invested_total": invested_total,
+        "open_invoices": open_invoices,
+        "total_debts": total_debts,
+        "net_worth": net_worth,
+        "month_income": month_income,
+        "month_expenses": month_expenses,
+        "month_net": month_income - month_expenses,
+        "savings_rate_pct": round(((month_income - month_expenses) / month_income) * 100) if month_income > 0 else 0,
+        "free_projected_month": free_projected,
+        "top_categories_all": sorted(by_cat.items(), key=lambda x: x[1], reverse=True)[:10],
+        "top_merchants_all": sorted(by_merchant.items(), key=lambda x: x[1], reverse=True)[:10],
+        "goals_count": len(goals),
+        "debts_count": len(debts),
+        "investments_count": len(investments),
+        "all_tx_count": len(all_tx),
+    }
+
+
+def _fallback_copilot_answer(question: str, digest: dict, ledger_data: dict) -> str:
+    q = _normalizar(question)
+    lines: list[str] = []
+
+    # Check if user asks "posso comprar / parcelar X"
+    amt_match = re.search(r"(?:r\$\s*)?(\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?|\d+(?:[.,]\d{1,2})?)", question, flags=re.I)
+    inst_match = re.search(r"\b(\d{1,2})\s*(?:x|vezes|parcelas?)\b", question, flags=re.I)
+    if any(w in q for w in ("posso comprar", "posso parcelar", "cabe no", "da para comprar", "aperta")) and amt_match:
+        cents = round(_parse_brl_number(amt_match.group(1)) * 100)
+        parts = int(inst_match.group(1)) if inst_match else 1
+        monthly_hit = round(cents / max(1, parts))
+        free = digest["free_projected_month"]
+        after = free - monthly_hit
+        verdict = "Cabe com folga" if after >= free * 0.25 and after > 0 else ("Cabe no limite — atenção" if after >= 0 else "Aperta o caixa do mês")
+        lines.append(f"**Análise de compra ({_brl(cents)} em {parts}x de {_brl(monthly_hit)}/mês): {verdict}.**")
+        lines.append(f"- Seu saldo livre projetado para este mês é **{_brl(free)}**.")
+        lines.append(f"- Após absorver a parcela de {_brl(monthly_hit)}, restam **{_brl(after)}** livres no mês.")
+        if digest["open_invoices"] > 0:
+            lines.append(f"- Lembre que você já possui **{_brl(digest['open_invoices'])}** em faturas de cartão em aberto.")
+        return "\n".join(lines)
+
+    # Check if user asks about a specific category or merchant
+    all_tx = [
+        *[e for e in ledger_data.get("entries", []) if not e.get("invoice") and e.get("kind") in ("fixo", "variável")],
+        *ledger_data.get("purchases", []),
+    ]
+    for cat, total in digest["top_categories_all"]:
+        if _normalizar(cat) in q and len(cat) >= 3:
+            lines.append(f"Na categoria **{cat}**, você soma **{_brl(total)}** nos lançamentos registrados.")
+            break
+    if not lines and any(w in q for w in ("gastei", "gasto", "quanto")):
+        # Try matching any keyword against descriptions
+        tokens = [w for w in re.findall(r"[a-z0-9]{3,}", q) if w not in ("quanto", "gastei", "gasto", "com", "nos", "ultimos", "meses", "este", "mes", "ano", "mais", "onde")]
+        if tokens:
+            hits = [t for t in all_tx if any(tok in _normalizar(f"{t.get('description','')} {t.get('category','')} {t.get('merchant','')}") for tok in tokens)]
+            if hits:
+                total_hits = sum(max(0, int(t["amount"]) - int(t.get("reimbursable") or 0)) for t in hits)
+                lines.append(f"Encontrei **{len(hits)} lançamento(s)** relacionados a `{' '.join(tokens[:2])}`, somando **{_brl(total_hits)}**.")
+
+    if not lines:
+        lines.append(f"**Raio-X do seu momento financeiro ({digest['month']}):**")
+        lines.append(f"- **Patrimônio líquido:** {_brl(digest['net_worth'])} (Livre: {_brl(digest['liquid_balance'])} · Reservas: {_brl(digest['reserve_balance'])} · Investimentos: {_brl(digest['invested_total'])})")
+        lines.append(f"- **Mês atual:** Entradas {_brl(digest['month_income'])} | Gastos {_brl(digest['month_expenses'])} | Resultado {_brl(digest['month_net'])} (Taxa de poupança: **{digest['savings_rate_pct']}%**)")
+        lines.append(f"- **Saldo livre projetado até o fim do mês:** {_brl(digest['free_projected_month'])}")
+        if digest["top_categories_all"]:
+            top3 = ", ".join(f"{c} ({_brl(v)})" for c, v in digest["top_categories_all"][:3])
+            lines.append(f"- **Maiores categorias de gasto:** {top3}")
+        if digest["total_debts"] > 0:
+            lines.append(f"- **Dívidas cadastradas:** {_brl(digest['total_debts'])} em {digest['debts_count']} contrato(s). Confira o simulador Bola de Neve vs. Avalanche na aba Patrimônio.")
+
+    return "\n".join(lines)
+
+
+def responder_copiloto_financeiro(
+    question: str,
+    ledger_data: dict,
+    today: str,
+    history: list[dict] | None = None,
+) -> dict:
+    """Answer conversational personal finance questions grounded in the user's real ledger."""
+    digest = _build_ledger_digest(ledger_data, today)
+    if client is None or types is None:
+        return {
+            "answer": _fallback_copilot_answer(question, digest, ledger_data),
+            "source": "local",
+        }
+
+    try:
+        recent_tx = sorted(
+            [
+                {
+                    "day": t.get("day"),
+                    "desc": t.get("description"),
+                    "cat": t.get("category"),
+                    "kind": t.get("kind"),
+                    "amount_brl": round(int(t.get("amount", 0)) / 100, 2),
+                }
+                for t in [
+                    *(e for e in ledger_data.get("entries", []) if not e.get("invoice")),
+                    *ledger_data.get("purchases", []),
+                ]
+            ],
+            key=lambda x: str(x["day"] or ""),
+            reverse=True,
+        )[:80]
+
+        context_json = json.dumps(
+            {
+                "resumo_brl": {
+                    "saldo_livre": round(digest["liquid_balance"] / 100, 2),
+                    "reservas": round(digest["reserve_balance"] / 100, 2),
+                    "investimentos": round(digest["invested_total"] / 100, 2),
+                    "faturas_em_aberto": round(digest["open_invoices"] / 100, 2),
+                    "dividas": round(digest["total_debts"] / 100, 2),
+                    "patrimonio_liquido": round(digest["net_worth"] / 100, 2),
+                    "entradas_mes": round(digest["month_income"] / 100, 2),
+                    "gastos_mes": round(digest["month_expenses"] / 100, 2),
+                    "taxa_poupanca_pct": digest["savings_rate_pct"],
+                    "saldo_livre_projetado_mes": round(digest["free_projected_month"] / 100, 2),
+                },
+                "top_categorias_brl": [[c, round(v / 100, 2)] for c, v in digest["top_categories_all"]],
+                "top_estabelecimentos_brl": [[m, round(v / 100, 2)] for m, v in digest["top_merchants_all"]],
+                "ultimos_lancamentos": recent_tx,
+            },
+            ensure_ascii=False,
+        )
+        history_text = "\n".join(
+            f"{'Usuário' if h.get('role') == 'user' else 'Copiloto'}: {h.get('text', '')}"
+            for h in (history or [])[-6:]
+        )
+        prompt = f"""Você é um planejador financeiro pessoal brasileiro (estilo CFP) atuando como Copiloto dentro do app Dinheiro.
+Data de hoje: {today}.
+Responda em português do Brasil, de forma objetiva, prática, empática e com números exatos em R$ baseados EXCLUSIVAMENTE nos dados abaixo. Nunca invente valores que não existam nos dados.
+
+Dados financeiros reais do usuário:
+<dados>
+{context_json}
+</dados>
+
+Histórico recente da conversa:
+{history_text or "(início da conversa)"}
+
+Pergunta atual do usuário:
+{question}"""
+
+        response = client.models.generate_content(
+            model=GEMINI_MODEL,
+            contents=prompt,
+            config=types.GenerateContentConfig(temperature=0.3),
+        )
+        text = (getattr(response, "text", None) or "").strip()
+        if text:
+            return {"answer": text, "source": "gemini"}
+    except Exception:
+        logger.exception("Falha no copiloto Gemini; usando resposta analítica local.")
+
+    return {
+        "answer": _fallback_copilot_answer(question, digest, ledger_data),
+        "source": "local",
+    }

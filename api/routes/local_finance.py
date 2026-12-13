@@ -17,7 +17,10 @@ def connection():
         yield conn
 
 
-COLLECTIONS = ("accounts", "entries", "plans", "budgets", "cards", "purchases", "invoices", "goals", "rules")
+COLLECTIONS = (
+    "accounts", "entries", "plans", "budgets", "cards", "purchases",
+    "invoices", "goals", "rules", "investments", "debts", "sinking_funds",
+)
 
 
 def read():

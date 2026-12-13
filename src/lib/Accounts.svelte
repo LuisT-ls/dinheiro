@@ -1,11 +1,12 @@
 <script lang="ts">
   import { tick } from 'svelte';
-  import { financeAction, type BankAccount, type CreditCard, type CardInvoice } from './api';
-  import { accountTypeLabels, hideValues, isReserveType, money } from './finance';
+  import { financeAction, type BankAccount, type CreditCard, type CardInvoice, type Currency } from './api';
+  import { accountTypeLabels, DEFAULT_FX_RATES, hideValues, isReserveType, money, toBrlCents } from './finance';
   import { currencyInput } from './currencyInput';
 
   export let accounts: BankAccount[], cards: CreditCard[], invoices: CardInvoice[];
   export let balances: Map<string, number>, busy: boolean, today: string;
+  export let fxRates: Record<Currency, number> = DEFAULT_FX_RATES;
   export let load: () => Promise<void>;
   export let create: () => void, transfer: () => void;
   export let manage: (action: 'edit' | 'clear' | 'delete' | 'archive', account: BankAccount) => void;
@@ -78,8 +79,8 @@
   $: visible = accounts.filter(
     (a) => Boolean(a.archived) === archived && a.name.toLocaleLowerCase().includes(search.trim().toLocaleLowerCase()),
   );
-  $: liquidTotal = active.filter((a) => !isReserveType(a.type)).reduce((sum, a) => sum + (balances.get(a.id) || 0), 0);
-  $: reserveTotal = active.filter((a) => isReserveType(a.type)).reduce((sum, a) => sum + (balances.get(a.id) || 0), 0);
+  $: liquidTotal = active.filter((a) => !isReserveType(a.type)).reduce((sum, a) => sum + toBrlCents(balances.get(a.id) || 0, a.currency, fxRates), 0);
+  $: reserveTotal = active.filter((a) => isReserveType(a.type)).reduce((sum, a) => sum + toBrlCents(balances.get(a.id) || 0, a.currency, fxRates), 0);
   $: openDebt = invoices.filter((i) => !i.paid).reduce((sum, i) => sum + i.amount, 0);
   $: netWorth = liquidTotal + reserveTotal - openDebt;
   $: reconcileDiff = reconciling ? Math.round((targetBalance ?? 0) * 100) - (balances.get(reconciling.id) ?? 0) : 0;
@@ -146,6 +147,7 @@
             <div class="title-wrap">
               <h3>{account.name}</h3>
               <span class="type-pill" class:reserve-pill={isReserveType(accType)}>{accountTypeLabels[accType]}</span>
+              {#if account.currency && account.currency !== 'BRL'}<span class="type-pill">{account.currency}</span>{/if}
             </div>
             <details class="options" use:dismissMenu>
               <summary aria-label={'Gerenciar ' + account.name} title="Gerenciar conta">•••</summary>
@@ -168,7 +170,10 @@
 
           <div class="bank-balance">
             <small>Saldo em conta</small>
-            <strong class:negative={(balances.get(account.id) || 0) < 0}>{money(balances.get(account.id) || 0, $hideValues)}</strong>
+            <strong class:negative={(balances.get(account.id) || 0) < 0}>{money(balances.get(account.id) || 0, $hideValues, account.currency || 'BRL')}</strong>
+            {#if account.currency && account.currency !== 'BRL'}
+              <small>≈ {money(toBrlCents(balances.get(account.id) || 0, account.currency, fxRates), $hideValues)} em BRL</small>
+            {/if}
           </div>
 
           <div class="card-actions">

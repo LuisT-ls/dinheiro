@@ -5,7 +5,7 @@ from secrets import token_hex
 from uuid import UUID
 from datetime import date, datetime, timezone
 from zoneinfo import ZoneInfo
-from typing import Literal
+from typing import Any, Literal
 
 from google.cloud import firestore
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -19,9 +19,21 @@ from ..security import require_authenticated_user
 
 router = APIRouter(prefix="/finance", dependencies=[Depends(require_authenticated_user)])
 
-COLLECTIONS = ("accounts", "entries", "plans", "budgets", "cards", "purchases", "invoices", "goals", "rules")
+COLLECTIONS = (
+    "accounts", "entries", "plans", "budgets", "cards", "purchases",
+    "invoices", "goals", "rules", "investments", "debts", "sinking_funds",
+)
 AccountType = Literal["checking", "wallet", "savings", "investment", "benefits"]
 EntryScope = Literal["pessoal", "profissional"]
+Currency = Literal["BRL", "USD", "EUR"]
+TaxCategory = Literal["saude", "educacao", "previdencia", "livro_caixa", "dependente", "outros"]
+
+
+class EntrySplit(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    category: str = Field(min_length=1, max_length=60)
+    amount: int = Field(strict=True, gt=0, le=99999999999)
+    description: str | None = Field(default=None, max_length=120)
 
 
 def _clean_tags(value: list[str] | None) -> list[str]:
@@ -42,8 +54,16 @@ def _dump_entry_fields(model: BaseModel) -> dict:
     data = model.model_dump(mode="json", exclude_none=True)
     if not data.get("tags"):
         data.pop("tags", None)
+    if not data.get("splits"):
+        data.pop("splits", None)
     if data.get("scope") == "pessoal":
         data.pop("scope", None)
+    if data.get("currency") == "BRL":
+        data.pop("currency", None)
+    if not data.get("reimbursed"):
+        data.pop("reimbursed", None)
+    if not data.get("tax_deductible"):
+        data.pop("tax_deductible", None)
     return data
 
 
@@ -53,6 +73,7 @@ class Account(BaseModel):
     archived: bool = False
     opening: int = Field(strict=True, ge=-99999999999, le=99999999999)
     type: AccountType = "checking"
+    currency: Currency = "BRL"
 
 
 class Entry(BaseModel):
@@ -67,11 +88,31 @@ class Entry(BaseModel):
     tags: list[str] = Field(default_factory=list)
     scope: EntryScope = "pessoal"
     quote_id: str | None = Field(default=None, max_length=80)
+    merchant: str | None = Field(default=None, max_length=80)
+    splits: list[EntrySplit] = Field(default_factory=list, max_length=20)
+    reimbursable: int | None = Field(default=None, strict=True, ge=0, le=99999999999)
+    reimbursed: bool = False
+    reimbursed_by: str | None = Field(default=None, max_length=80)
+    tax_deductible: bool = False
+    tax_category: TaxCategory | None = None
+    provider_doc: str | None = Field(default=None, max_length=32)
+    currency: Currency = "BRL"
+    original_currency_amount: int | None = Field(default=None, strict=True, gt=0, le=99999999999)
+    fx_rate: float | None = Field(default=None, gt=0, le=100000)
 
     @field_validator("tags", mode="before")
     @classmethod
     def normalize_tags(cls, value):
         return _clean_tags(value)
+
+    @model_validator(mode="after")
+    def validate_splits_and_reimbursable(self):
+        if self.splits:
+            if sum(s.amount for s in self.splits) != self.amount:
+                raise ValueError("A soma da divisão por categorias deve ser igual ao valor total.")
+        if self.reimbursable is not None and self.reimbursable > self.amount:
+            raise ValueError("O valor reembolsável não pode ser maior que o lançamento.")
+        return self
 
 
 class Transfer(Entry):
@@ -106,6 +147,39 @@ def ledger():
         name: [{**doc.to_dict(), "id": doc.id} for doc in collection(name).stream()]
         for name in COLLECTIONS
     }
+
+
+class RestoreBackup(BaseModel):
+    version: int = Field(default=1, ge=1, le=2)
+    mode: Literal["merge", "replace"] = "merge"
+    data: dict[str, Any]
+
+
+@router.post("/restore")
+def restore_backup(payload: RestoreBackup):
+    def apply(read, write):
+        counts = {}
+        existing_all = {name: read(name, None) for name in COLLECTIONS} if payload.mode == "replace" else {}
+        if payload.mode == "replace":
+            for name, docs in existing_all.items():
+                for doc_id in docs:
+                    write(name, doc_id, None)
+        for name in COLLECTIONS:
+            items = payload.data.get(name, [])
+            if not isinstance(items, list):
+                continue
+            restored = 0
+            for item in items[:5000]:
+                if not isinstance(item, dict):
+                    continue
+                doc_id = str(item.get("id") or token_hex(10))[:128]
+                body = {k: v for k, v in item.items() if k != "id"}
+                write(name, doc_id, body)
+                restored += 1
+            counts[name] = restored
+        return {"restored": counts, "total": sum(counts.values())}
+
+    return atomic(local_enabled(), apply)
 
 
 @router.get("/export")
@@ -645,6 +719,7 @@ class Budget(BaseModel):
     category: str = Field(min_length=1, max_length=60)
     month: str = Field(pattern=r"^\d{4}-(0[1-9]|1[0-2])$")
     amount: int = Field(strict=True, gt=0, le=99999999999)
+    rollover: bool = False
 
 
 @router.put("/budgets")
@@ -688,6 +763,7 @@ def copy_budgets(payload: BudgetCopy):
                 "category": item["category"],
                 "month": payload.target_month,
                 "amount": item["amount"],
+                "rollover": bool(item.get("rollover", False)),
             })
             count += 1
         return {"count": count}

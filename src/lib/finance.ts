@@ -2,13 +2,18 @@ import { writable } from 'svelte/store';
 import { browser } from '$app/environment';
 import type {
   AccountType,
+  AssetClass,
   BankAccount,
   CardInvoice,
   CardPurchase,
   CategoryRule,
   CreditCard,
+  Currency,
+  DebtItem,
+  Investment,
   LedgerEntry,
   PlanSeries,
+  TaxCategory,
 } from './api';
 
 export const labels: Record<LedgerEntry['kind'], string> = {
@@ -26,6 +31,28 @@ export const accountTypeLabels: Record<AccountType, string> = {
   benefits: 'Benefícios (VR/VA)',
 };
 
+export const assetClassLabels: Record<AssetClass, string> = {
+  renda_fixa: 'Renda Fixa (CDB/LCI/LCA)',
+  tesouro: 'Tesouro Direto',
+  acoes: 'Ações',
+  fiis: 'Fundos Imobiliários (FIIs)',
+  etfs: 'ETFs / Exterior',
+  cripto: 'Criptomoedas',
+  previdencia: 'Previdência Privada',
+  outros: 'Outros ativos',
+};
+
+export const taxCategoryLabels: Record<TaxCategory, string> = {
+  saude: 'Saúde (médico, dentista, plano)',
+  educacao: 'Educação (ensino regular)',
+  previdencia: 'Previdência Privada (PGBL)',
+  livro_caixa: 'Livro-Caixa / Despesa Profissional',
+  dependente: 'Dependentes / Pensão',
+  outros: 'Outras deduções',
+};
+
+export const DEFAULT_FX_RATES: Record<Currency, number> = { BRL: 1, USD: 5.8, EUR: 6.25 };
+
 export const isReserveType = (type?: AccountType) => type === 'savings' || type === 'investment';
 export const isLiquidType = (type?: AccountType) => !isReserveType(type);
 
@@ -41,8 +68,19 @@ if (browser) {
   });
 }
 
-const currency = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' });
-export const money = (cents: number, masked = false) => (masked ? 'R$ •••••' : currency.format((cents || 0) / 100));
+const formatters: Record<Currency, Intl.NumberFormat> = {
+  BRL: new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }),
+  USD: new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'USD' }),
+  EUR: new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'EUR' }),
+};
+
+export const money = (cents: number, masked = false, currency: Currency = 'BRL') =>
+  masked ? (currency === 'BRL' ? 'R$ •••••' : `${currency} ••••`) : formatters[currency].format((cents || 0) / 100);
+
+export function toBrlCents(cents: number, currency: Currency | undefined, fxRates: Record<Currency, number> = DEFAULT_FX_RATES): number {
+  if (!currency || currency === 'BRL') return cents;
+  return Math.round(cents * (fxRates[currency] || DEFAULT_FX_RATES[currency] || 1));
+}
 
 export type ExpenseBasis = 'installments' | 'purchase';
 
@@ -68,11 +106,32 @@ function addMonthsClamped(isoDate: string, offset: number): string {
   return `${ny}-${String(nm + 1).padStart(2, '0')}-${String(Math.min(d, maxDay)).padStart(2, '0')}`;
 }
 
-/**
- * Expand card purchases into LedgerEntry records according to the selected accounting basis:
- * - 'installments': each installment is placed in its invoice closing month with its monthly slice amount
- * - 'purchase': full purchase amount on purchase.day
- */
+/** Personal out-of-pocket amount (subtracts reimbursable portion so split bills don't skew spending). */
+export function personalExpenseAmount(entry: LedgerEntry): number {
+  if (entry.kind !== 'fixo' && entry.kind !== 'variável') return entry.amount;
+  const reimb = entry.reimbursable || 0;
+  if (!reimb) return entry.amount;
+  if (entry.originalAmount && entry.originalAmount > 0 && entry.amount !== entry.originalAmount) {
+    const ratio = entry.amount / entry.originalAmount;
+    return Math.max(0, entry.amount - Math.round(reimb * ratio));
+  }
+  return Math.max(0, entry.amount - reimb);
+}
+
+/** Expand an entry into category slices (respects split transactions and reimbursable deductions). */
+export function expandEntryCategoryAmounts(entry: LedgerEntry): { category: string; amount: number }[] {
+  const personal = personalExpenseAmount(entry);
+  if (personal <= 0) return [];
+  if (entry.splits && entry.splits.length > 0) {
+    const splitTotal = entry.splits.reduce((s, sp) => s + sp.amount, 0) || 1;
+    return entry.splits.map((sp) => ({
+      category: sp.category || 'Sem categoria',
+      amount: Math.round((sp.amount / splitTotal) * personal),
+    }));
+  }
+  return [{ category: entry.category || 'Sem categoria', amount: personal }];
+}
+
 export function purchasesToActivity(purchases: CardPurchase[], basis: ExpenseBasis): LedgerEntry[] {
   if (basis === 'purchase') {
     return purchases.map((p) => ({
@@ -87,9 +146,10 @@ export function purchasesToActivity(purchases: CardPurchase[], basis: ExpenseBas
     const part = Math.floor(p.amount / count);
     const extra = p.amount % count;
     for (let i = 0; i < count; i++) {
-      const sliceDay = i === 0 && p.first_closing.slice(0, 7) === p.day.slice(0, 7)
-        ? p.day
-        : addMonthsClamped(p.first_closing, i);
+      const sliceDay =
+        i === 0 && p.first_closing.slice(0, 7) === p.day.slice(0, 7)
+          ? p.day
+          : addMonthsClamped(p.first_closing, i);
       expanded.push({
         ...p,
         account: p.card,
@@ -118,7 +178,7 @@ export function summary(entries: LedgerEntry[]) {
   const totals = { entrada: 0, fixo: 0, variável: 0 };
   for (const entry of entries) {
     if (entry.invoice || entry.kind === 'transferência') continue;
-    totals[entry.kind] += entry.amount;
+    totals[entry.kind] += entry.kind === 'entrada' ? entry.amount : personalExpenseAmount(entry);
   }
   return totals;
 }
@@ -158,13 +218,15 @@ export function categoryBreakdown(currentItems: LedgerEntry[], previousItems: Le
   const prevMap = new Map<string, number>();
   for (const e of currentItems) {
     if (e.invoice || (e.kind !== 'fixo' && e.kind !== 'variável')) continue;
-    const cat = e.category || 'Sem categoria';
-    curMap.set(cat, (curMap.get(cat) ?? 0) + e.amount);
+    for (const slice of expandEntryCategoryAmounts(e)) {
+      curMap.set(slice.category, (curMap.get(slice.category) ?? 0) + slice.amount);
+    }
   }
   for (const e of previousItems) {
     if (e.invoice || (e.kind !== 'fixo' && e.kind !== 'variável')) continue;
-    const cat = e.category || 'Sem categoria';
-    prevMap.set(cat, (prevMap.get(cat) ?? 0) + e.amount);
+    for (const slice of expandEntryCategoryAmounts(e)) {
+      prevMap.set(slice.category, (prevMap.get(slice.category) ?? 0) + slice.amount);
+    }
   }
   const total = [...curMap.values()].reduce((s, v) => s + v, 0);
   return [...curMap.entries()]
@@ -186,13 +248,16 @@ export function categoryBreakdown(currentItems: LedgerEntry[], previousItems: Le
 export interface FinancialPosition {
   liquidBalance: number;
   reserveBalance: number;
+  investmentsTotal: number;
   totalActiveBalance: number;
   openInvoicesTotal: number;
+  debtsTotal: number;
   netWorth: number;
   pendingIncomeMonth: number;
   pendingDebitExpensesMonth: number;
   unpaidInvoicesMonth: number;
   projectedFreeBalance: number;
+  pendingReimbursements: number;
 }
 
 export function computePosition(params: {
@@ -201,19 +266,41 @@ export function computePosition(params: {
   plans: PlanSeries[];
   invoices: CardInvoice[];
   period: string;
+  investments?: Investment[];
+  debts?: DebtItem[];
+  entries?: LedgerEntry[];
+  purchases?: CardPurchase[];
+  fxRates?: Record<Currency, number>;
 }): FinancialPosition {
-  const { accounts, balances, plans, invoices, period } = params;
+  const {
+    accounts,
+    balances,
+    plans,
+    invoices,
+    period,
+    investments = [],
+    debts = [],
+    entries = [],
+    purchases = [],
+    fxRates = DEFAULT_FX_RATES,
+  } = params;
+
   const active = accounts.filter((a) => !a.archived);
   let liquidBalance = 0;
   let reserveBalance = 0;
   for (const a of active) {
-    const bal = balances.get(a.id) ?? 0;
+    const bal = toBrlCents(balances.get(a.id) ?? 0, a.currency, fxRates);
     if (isReserveType(a.type)) reserveBalance += bal;
     else liquidBalance += bal;
   }
+  const investmentsTotal = investments.reduce(
+    (s, inv) => s + toBrlCents(Math.round(inv.quantity * inv.current_price), inv.currency, fxRates),
+    0,
+  );
   const totalActiveBalance = liquidBalance + reserveBalance;
   const openInvoicesTotal = invoices.filter((i) => !i.paid).reduce((s, i) => s + i.amount, 0);
-  const netWorth = totalActiveBalance - openInvoicesTotal;
+  const debtsTotal = debts.reduce((s, d) => s + d.balance, 0);
+  const netWorth = totalActiveBalance + investmentsTotal - openInvoicesTotal - debtsTotal;
 
   let pendingIncomeMonth = 0;
   let pendingDebitExpensesMonth = 0;
@@ -234,16 +321,24 @@ export function computePosition(params: {
 
   const projectedFreeBalance = liquidBalance + pendingIncomeMonth - pendingDebitExpensesMonth - unpaidInvoicesMonth;
 
+  const pendingReimbursements = [...entries, ...purchases].reduce(
+    (s, item) => s + (item.reimbursable && !item.reimbursed ? item.reimbursable : 0),
+    0,
+  );
+
   return {
     liquidBalance,
     reserveBalance,
+    investmentsTotal,
     totalActiveBalance,
     openInvoicesTotal,
+    debtsTotal,
     netWorth,
     pendingIncomeMonth,
     pendingDebitExpensesMonth,
     unpaidInvoicesMonth,
     projectedFreeBalance,
+    pendingReimbursements,
   };
 }
 

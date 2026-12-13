@@ -7,10 +7,10 @@ from typing import Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from ..security import require_authenticated_user
-from .finance import Settlement, local_enabled, require_account
+from .finance import Currency, EntrySplit, Settlement, TaxCategory, local_enabled, require_account
 from .finance_store import atomic
 
 router = APIRouter(prefix="/finance/cards", dependencies=[Depends(require_authenticated_user)])
@@ -52,11 +52,30 @@ class Purchase(BaseModel):
     tags: list[str] = Field(default_factory=list)
     scope: Literal["pessoal", "profissional"] = "pessoal"
     reference: str | None = Field(default=None, max_length=200)
+    merchant: str | None = Field(default=None, max_length=80)
+    splits: list[EntrySplit] = Field(default_factory=list, max_length=20)
+    reimbursable: int | None = Field(default=None, strict=True, ge=0, le=99999999999)
+    reimbursed: bool = False
+    reimbursed_by: str | None = Field(default=None, max_length=80)
+    tax_deductible: bool = False
+    tax_category: TaxCategory | None = None
+    provider_doc: str | None = Field(default=None, max_length=32)
+    currency: Currency = "BRL"
+    original_currency_amount: int | None = Field(default=None, strict=True, gt=0, le=99999999999)
+    fx_rate: float | None = Field(default=None, gt=0, le=100000)
 
     @field_validator("tags", mode="before")
     @classmethod
     def normalize_tags(cls, value):
         return _clean_tags(value)
+
+    @model_validator(mode="after")
+    def validate_extras(self):
+        if self.splits and sum(s.amount for s in self.splits) != self.amount:
+            raise ValueError("A soma da divisão por categorias deve ser igual ao valor total.")
+        if self.reimbursable is not None and self.reimbursable > self.amount:
+            raise ValueError("O valor reembolsável não pode ser maior que o valor da compra.")
+        return self
 
 
 class Payment(Settlement):
@@ -241,11 +260,30 @@ class ImportedCardPurchase(BaseModel):
     notes: str | None = Field(default=None, max_length=500)
     tags: list[str] = Field(default_factory=list)
     scope: Literal["pessoal", "profissional"] = "pessoal"
+    merchant: str | None = Field(default=None, max_length=80)
+    splits: list[EntrySplit] = Field(default_factory=list, max_length=20)
+    reimbursable: int | None = Field(default=None, strict=True, ge=0, le=99999999999)
+    reimbursed: bool = False
+    reimbursed_by: str | None = Field(default=None, max_length=80)
+    tax_deductible: bool = False
+    tax_category: TaxCategory | None = None
+    provider_doc: str | None = Field(default=None, max_length=32)
+    currency: Currency = "BRL"
+    original_currency_amount: int | None = Field(default=None, strict=True, gt=0, le=99999999999)
+    fx_rate: float | None = Field(default=None, gt=0, le=100000)
 
     @field_validator("tags", mode="before")
     @classmethod
     def normalize_tags(cls, value):
         return _clean_tags(value)
+
+    @model_validator(mode="after")
+    def validate_extras(self):
+        if self.splits and sum(s.amount for s in self.splits) != self.amount:
+            raise ValueError("A soma da divisão por categorias deve ser igual ao valor total.")
+        if self.reimbursable is not None and self.reimbursable > self.amount:
+            raise ValueError("O valor reembolsável não pode ser maior que o lançamento.")
+        return self
 
 
 @router.post("/{card_id}/imports")
@@ -303,8 +341,16 @@ def record_purchase(read, write, card_id, purchase, key):
     data = purchase.model_dump(mode="json", exclude={"request_id"}, exclude_none=True)
     if not data.get("tags"):
         data.pop("tags", None)
+    if not data.get("splits"):
+        data.pop("splits", None)
     if data.get("scope") == "pessoal":
         data.pop("scope", None)
+    if data.get("currency") == "BRL":
+        data.pop("currency", None)
+    if not data.get("reimbursed"):
+        data.pop("reimbursed", None)
+    if not data.get("tax_deductible"):
+        data.pop("tax_deductible", None)
     previous = read("purchases", key)
     if previous:
         if previous["card"] != card_id or any(previous.get(k) != v for k, v in data.items()):
@@ -401,11 +447,30 @@ class ExpenseEdit(BaseModel):
     notes: str | None = Field(default=None, max_length=500)
     tags: list[str] = Field(default_factory=list)
     scope: Literal["pessoal", "profissional"] = "pessoal"
+    merchant: str | None = Field(default=None, max_length=80)
+    splits: list[EntrySplit] = Field(default_factory=list, max_length=20)
+    reimbursable: int | None = Field(default=None, strict=True, ge=0, le=99999999999)
+    reimbursed: bool = False
+    reimbursed_by: str | None = Field(default=None, max_length=80)
+    tax_deductible: bool = False
+    tax_category: TaxCategory | None = None
+    provider_doc: str | None = Field(default=None, max_length=32)
+    currency: Currency = "BRL"
+    original_currency_amount: int | None = Field(default=None, strict=True, gt=0, le=99999999999)
+    fx_rate: float | None = Field(default=None, gt=0, le=100000)
 
     @field_validator("tags", mode="before")
     @classmethod
     def normalize_tags(cls, value):
         return _clean_tags(value)
+
+    @model_validator(mode="after")
+    def validate_extras(self):
+        if self.splits and sum(s.amount for s in self.splits) != self.amount:
+            raise ValueError("A soma da divisão por categorias deve ser igual ao valor total.")
+        if self.reimbursable is not None and self.reimbursable > self.amount:
+            raise ValueError("O valor reembolsável não pode ser maior que o lançamento.")
+        return self
 
 
 @router.put("/expenses/{identifier}")
@@ -436,7 +501,13 @@ def edit_expense(identifier: str, expense: ExpenseEdit):
             if not expense.card:
                 raise HTTPException(422, "Selecione o cartão.")
             purchase_data = expense.model_dump(
-                include={"description", "category", "kind", "day", "amount", "installments", "notes", "tags", "scope"}
+                include={
+                    "description", "category", "kind", "day", "amount", "installments",
+                    "notes", "tags", "scope", "merchant", "splits",
+                    "reimbursable", "reimbursed", "reimbursed_by",
+                    "tax_deductible", "tax_category", "provider_doc",
+                    "currency", "original_currency_amount", "fx_rate",
+                }
             )
             purchase_data["request_id"] = "00000000-0000-0000-0000-000000000000"
             record_purchase(staged_read, staged_write, expense.card, Purchase(**purchase_data), identifier)
@@ -448,13 +519,27 @@ def edit_expense(identifier: str, expense: ExpenseEdit):
             require_account(read, expense.account, allowed)
             data = expense.model_dump(
                 mode="json",
-                include={"description", "category", "kind", "day", "amount", "account", "notes", "tags", "scope"},
+                include={
+                    "description", "category", "kind", "day", "amount", "account",
+                    "notes", "tags", "scope", "merchant", "splits",
+                    "reimbursable", "reimbursed", "reimbursed_by",
+                    "tax_deductible", "tax_category", "provider_doc",
+                    "currency", "original_currency_amount", "fx_rate",
+                },
                 exclude_none=True,
             )
             if not data.get("tags"):
                 data.pop("tags", None)
+            if not data.get("splits"):
+                data.pop("splits", None)
             if data.get("scope") == "pessoal":
                 data.pop("scope", None)
+            if data.get("currency") == "BRL":
+                data.pop("currency", None)
+            if not data.get("reimbursed"):
+                data.pop("reimbursed", None)
+            if not data.get("tax_deductible"):
+                data.pop("tax_deductible", None)
             staged_write("entries", identifier, data)
             target_kind = "entries"
         if previous.get("reference"):

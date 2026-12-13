@@ -102,3 +102,38 @@ export function exportJsonBackup(data: Record<string, unknown>, filename?: strin
   downloadBlob(blob, filename || `dinheiro-backup-${stamp}.json`);
 }
 
+export function exportDreCsv(
+  year: string,
+  rows: { section: string; category: string; months: number[]; total: number; average: number }[],
+) {
+  const header = ['Grupo', 'Categoria', 'Jan', 'Fev', 'Mar', 'Abr', 'Mai', 'Jun', 'Jul', 'Ago', 'Set', 'Out', 'Nov', 'Dez', 'Total', 'Média'];
+  const fmt = (cents: number) => (cents / 100).toFixed(2).replace('.', ',');
+  const lines = [header.join(';')];
+  for (const r of rows) {
+    lines.push([r.section, r.category, ...r.months.map(fmt), fmt(r.total), fmt(r.average)].map(csvEscape).join(';'));
+  }
+  const blob = new Blob(['\ufeff' + lines.join('\n')], { type: 'text/csv;charset=utf-8' });
+  downloadBlob(blob, `dre-pessoal-${year}.csv`);
+}
+
+export function exportIrpfCsv(
+  year: string,
+  deductibles: { taxCategory: string; day: string; description: string; providerDoc: string; amount: number }[],
+  dec31Accounts: { name: string; currency: string; balanceBrl: number }[],
+) {
+  const fmt = (cents: number) => (cents / 100).toFixed(2).replace('.', ',');
+  const lines = [
+    `RELATORIO AUXILIAR IRPF ${year}`,
+    '',
+    'DESPESAS DEDUTIVEIS',
+    ['Tipo IRPF', 'Data', 'Descrição', 'CPF/CNPJ Prestador', 'Valor (R$)'].join(';'),
+    ...deductibles.map((d) => [d.taxCategory, d.day, d.description, d.providerDoc, fmt(d.amount)].map(csvEscape).join(';')),
+    '',
+    `BENS E DIREITOS - SALDOS EM 31/12/${year}`,
+    ['Conta', 'Moeda', 'Saldo em BRL (R$)'].join(';'),
+    ...dec31Accounts.map((a) => [a.name, a.currency, fmt(a.balanceBrl)].map(csvEscape).join(';')),
+  ];
+  const blob = new Blob(['\ufeff' + lines.join('\n')], { type: 'text/csv;charset=utf-8' });
+  downloadBlob(blob, `irpf-auxiliar-${year}.csv`);
+}
+

@@ -14,7 +14,8 @@
     type PlanRow,
     type PlanSeries,
   } from './api';
-  import { hideValues, matchCategoryRule, money, parseTagsInput, shiftIsoMonth } from './finance';
+  import { expandEntryCategoryAmounts, hideValues, matchCategoryRule, money, parseTagsInput, shiftIsoMonth } from './finance';
+  import { computeBudgetRollover } from './analytics';
   import { estimateBrazilCltSalary, distributeNetSalary } from './brazilSalary';
 
   export let accounts: BankAccount[], entries: LedgerEntry[], plans: PlanSeries[], budgets: CategoryBudget[];
@@ -51,6 +52,7 @@
   let effectiveAmount: number | undefined, calculateNet = true;
   let months = 1, day = '', account = '', kind: PlanRow['kind'] = 'fixo';
   let scope: EntryScope = 'pessoal', tagsInput = '', notes = '';
+  let budgetRollover = false;
 
   // Goal state
   let editingGoal: FinancialGoal | undefined;
@@ -90,15 +92,17 @@
     .filter((b) => b.month === period)
     .map((b) => {
       const spent = budgetEntries
-        .filter(
-          (e) =>
-            e.day.startsWith(period) &&
-            (e.kind === 'fixo' || e.kind === 'variável') &&
-            (e.category || 'Sem categoria').toLowerCase() === b.category.toLowerCase(),
-        )
-        .reduce((sum, e) => sum + e.amount, 0);
-      const pct = b.amount > 0 ? Math.round((spent / b.amount) * 100) : 0;
-      return { ...b, spent, pct };
+        .filter((e) => !e.invoice && e.day.startsWith(period) && (e.kind === 'fixo' || e.kind === 'variável'))
+        .reduce((sum, e) => {
+          const hit = expandEntryCategoryAmounts(e)
+            .filter((s) => s.category.toLowerCase() === b.category.toLowerCase())
+            .reduce((cs, s) => cs + s.amount, 0);
+          return sum + hit;
+        }, 0);
+      const rolloverDelta = b.rollover ? computeBudgetRollover(budgets, budgetEntries, period, b.category) : 0;
+      const effectiveLimit = Math.max(1, b.amount + rolloverDelta);
+      const pct = Math.round((spent / effectiveLimit) * 100);
+      return { ...b, spent, rolloverDelta, effectiveLimit, pct };
     })
     .sort((a, b) => b.pct - a.pct);
 
@@ -191,9 +195,11 @@
     }
     if (mode === 'settle') day = today;
 
+    budgetRollover = false;
     if (mode === 'budget' && extra?.budget) {
       category = extra.budget.category;
       amount = extra.budget.amount / 100;
+      budgetRollover = Boolean(extra.budget.rollover);
     }
 
     if (mode === 'goal') {
@@ -467,7 +473,7 @@
         await financeAction('plans/' + key + '/' + index + '/unsettle', {});
         notice = 'Baixa estornada. O item voltou a ficar pendente na agenda.';
       } else if (mode === 'budget') {
-        await financeAction('budgets', { month: period, category, amount: cents }, 'PUT');
+        await financeAction('budgets', { month: period, category, amount: cents, rollover: budgetRollover }, 'PUT');
         notice = 'Limite mensal atualizado.';
       } else if (mode === 'goal') {
         const payload = {
@@ -594,7 +600,7 @@
       </div>
     </header>
     {#each limits as b (b.id)}
-      {@const status = b.spent > b.amount ? 'over' : b.pct >= 80 ? 'warn' : 'ok'}
+      {@const status = b.spent > b.effectiveLimit ? 'over' : b.pct >= 80 ? 'warn' : 'ok'}
       <div class="line">
         <div class="limit-info">
           <div class="limit-head">
@@ -602,12 +608,15 @@
             <span class="pill" class:pill-over={status === 'over'} class:pill-warn={status === 'warn'}>
               {status === 'over' ? 'Acima do limite' : status === 'warn' ? `Atenção (${b.pct}%)` : `${b.pct}% usado`}
             </span>
+            {#if b.rollover}
+              <span class="pill">Rollover {b.rolloverDelta >= 0 ? '+' : '−'}{money(Math.abs(b.rolloverDelta), $hideValues)}</span>
+            {/if}
           </div>
-          <small>{money(b.spent, $hideValues)} utilizados de {money(b.amount, $hideValues)}</small>
-          <progress class:warn={status === 'warn'} class:over={status === 'over'} value={b.spent} max={b.amount} aria-label={'Consumo de ' + b.category}></progress>
+          <small>{money(b.spent, $hideValues)} utilizados de {money(b.effectiveLimit, $hideValues)}{b.rollover && b.rolloverDelta !== 0 ? ` (base ${money(b.amount, $hideValues)})` : ''}</small>
+          <progress class:warn={status === 'warn'} class:over={status === 'over'} value={b.spent} max={b.effectiveLimit} aria-label={'Consumo de ' + b.category}></progress>
         </div>
-        <strong data-flow={b.spent > b.amount ? 'expense' : 'neutral'}>
-          {money(Math.abs(b.amount - b.spent), $hideValues)} {b.spent > b.amount ? 'acima' : 'disponíveis'}
+        <strong data-flow={b.spent > b.effectiveLimit ? 'expense' : 'neutral'}>
+          {money(Math.abs(b.effectiveLimit - b.spent), $hideValues)} {b.spent > b.effectiveLimit ? 'acima' : 'disponíveis'}
         </strong>
         <div class="btn-row">
           <button type="button" on:click={() => inspect(b.category)}>Ver gastos</button>
@@ -857,6 +866,9 @@
             <input required type="text" inputmode="numeric" placeholder="R$ 0,00" use:currencyInput={{ value: amount, change: (v) => (amount = v), min: .01, max: 999999999.99 }} />
           </label>
           {#if twoReceipts && calculateNet}<small>Líquido previsto no primeiro recebimento: {money(salaryAmounts[0])}</small>{/if}
+          {#if mode === 'budget'}
+            <label class="choice"><input type="checkbox" bind:checked={budgetRollover} /> Ativar Rollover (acumular sobra ou déficit do mês anterior)</label>
+          {/if}
         {/if}
         {#if mode === 'plan' && !twoReceipts}
           <label>Escopo<select bind:value={scope}><option value="pessoal">Pessoal</option><option value="profissional">Profissional</option></select></label>

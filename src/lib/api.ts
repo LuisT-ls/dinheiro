@@ -252,10 +252,20 @@ export function parseClientRequest(mensagem: string): Promise<AIInterpretation> 
 
 export type AccountType = 'checking' | 'wallet' | 'savings' | 'investment' | 'benefits';
 export type EntryScope = 'pessoal' | 'profissional';
+export type Currency = 'BRL' | 'USD' | 'EUR';
+export type TaxCategory = 'saude' | 'educacao' | 'previdencia' | 'livro_caixa' | 'dependente' | 'outros';
+export type AssetClass = 'renda_fixa' | 'tesouro' | 'acoes' | 'fiis' | 'etfs' | 'cripto' | 'previdencia' | 'outros';
+
+export interface EntrySplit {
+  category: string;
+  amount: number;
+  description?: string | null;
+}
 
 export interface BankAccount {
   archived?: boolean;
   type?: AccountType;
+  currency?: Currency;
   id: string;
   name: string;
   opening: number;
@@ -270,6 +280,17 @@ export interface LedgerEntry {
   tags?: string[];
   scope?: EntryScope;
   quote_id?: string;
+  merchant?: string;
+  splits?: EntrySplit[];
+  reimbursable?: number;
+  reimbursed?: boolean;
+  reimbursed_by?: string;
+  tax_deductible?: boolean;
+  tax_category?: TaxCategory;
+  provider_doc?: string;
+  currency?: Currency;
+  original_currency_amount?: number;
+  fx_rate?: number;
   installments?: number;
   installmentNumber?: number;
   originalAmount?: number;
@@ -302,6 +323,50 @@ export interface CategoryRule {
   tags?: string[];
 }
 
+export interface InvestmentDividend {
+  id: string;
+  day: string;
+  amount: number;
+  kind: 'dividendo' | 'jcp' | 'rendimento' | 'aluguel';
+}
+
+export interface Investment {
+  id: string;
+  name: string;
+  ticker?: string;
+  asset_class: AssetClass;
+  institution?: string;
+  quantity: number;
+  avg_price: number;
+  current_price: number;
+  currency?: Currency;
+  annual_yield_pct?: number;
+  notes?: string;
+  dividends?: InvestmentDividend[];
+}
+
+export interface DebtItem {
+  id: string;
+  name: string;
+  balance: number;
+  interest_rate_monthly: number;
+  min_payment: number;
+  due_day?: number;
+  creditor?: string;
+  notes?: string;
+}
+
+export interface SinkingFund {
+  id: string;
+  name: string;
+  target_amount: number;
+  saved_amount: number;
+  due_date: string;
+  recurrence: 'annual' | 'semiannual' | 'once';
+  category: string;
+  notes?: string;
+}
+
 export interface SmartEntrySuggestion {
   description: string;
   amount: number | null;
@@ -318,6 +383,37 @@ export interface SmartEntrySuggestion {
   source: 'gemini' | 'local';
 }
 
+export interface ReceiptExtraction {
+  description: string;
+  merchant?: string | null;
+  amount: number | null;
+  day: string;
+  kind: 'entrada' | 'fixo' | 'variável';
+  method: 'debit' | 'credit';
+  category: string;
+  installments: number;
+  provider_doc?: string | null;
+  tax_deductible: boolean;
+  tax_category?: TaxCategory | null;
+  notes?: string | null;
+  account?: string | null;
+  card?: string | null;
+}
+
+export interface FxRatesResponse {
+  base: 'BRL';
+  rates: Record<Currency, number>;
+  source: string;
+  updated_at: string;
+}
+
+export interface OpenFinanceStatus {
+  provider: string;
+  configured: boolean;
+  docs_url: string;
+  env_vars: string[];
+}
+
 export interface FinanceLedger {
   accounts: BankAccount[];
   entries: LedgerEntry[];
@@ -329,10 +425,30 @@ export interface FinanceLedger {
   invoices: CardInvoice[];
   goals: FinancialGoal[];
   rules: CategoryRule[];
+  investments: Investment[];
+  debts: DebtItem[];
+  sinking_funds: SinkingFund[];
 }
 
 export const getLedger = () => request<FinanceLedger>('/finance');
 export const exportFinanceBackup = () => request<Record<string, unknown>>('/finance/export');
+export const restoreFinanceBackup = (data: Record<string, unknown>, mode: 'merge' | 'replace' = 'merge') =>
+  request<{ restored: Record<string, number>; total: number }>('/finance/restore', {
+    method: 'POST',
+    body: JSON.stringify({ version: 1, mode, data }),
+  });
+export const getFxRates = () => request<FxRatesResponse>('/finance/fx');
+export const getOpenFinanceStatus = () => request<OpenFinanceStatus>('/finance/open-finance/status');
+export const chatWithCopilot = (question: string, history: { role: 'user' | 'assistant'; text: string }[] = []) =>
+  request<{ answer: string; source: 'gemini' | 'local' }>('/finance/ai/chat', {
+    method: 'POST',
+    body: JSON.stringify({ question, history }),
+  });
+export const parseReceiptOcr = (payload: { mime_type: string; data_base64: string; filename?: string }) =>
+  request<ReceiptExtraction>('/finance/ai/parse-receipt', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
 export const addAccount = (account: Omit<BankAccount, 'id'>) =>
   request<BankAccount>('/finance/accounts', { method: 'POST', body: JSON.stringify(account) });
 export const addEntry = (entry: Omit<LedgerEntry, 'id'>) =>
@@ -381,7 +497,7 @@ export interface PlanRow {
   settled?: string;
 }
 export interface PlanSeries { id: string; rows: PlanRow[] }
-export interface CategoryBudget { id: string; category: string; month: string; amount: number }
+export interface CategoryBudget { id: string; category: string; month: string; amount: number; rollover?: boolean }
 
 export function financeAction<T = unknown>(path: string, payload?: unknown, method = 'POST') {
   return request<T>('/finance/' + path, {
@@ -405,5 +521,16 @@ export interface CardPurchase {
   tags?: string[];
   scope?: EntryScope;
   reference?: string;
+  merchant?: string;
+  splits?: EntrySplit[];
+  reimbursable?: number;
+  reimbursed?: boolean;
+  reimbursed_by?: string;
+  tax_deductible?: boolean;
+  tax_category?: TaxCategory;
+  provider_doc?: string;
+  currency?: Currency;
+  original_currency_amount?: number;
+  fx_rate?: number;
 }
 export interface CardInvoice { id: string; card: string; closing: string; due: string; amount: number; paid?: string; account?: string }
