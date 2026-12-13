@@ -249,3 +249,55 @@ export function parseClientRequest(mensagem: string): Promise<AIInterpretation> 
     body: JSON.stringify({ mensagem }),
   });
 }
+
+export interface BankAccount {
+  archived?: boolean;
+  id: string;
+  name: string;
+  opening: number;
+}
+
+export interface LedgerEntry {
+  invoice?: string;
+  card?: string;
+  category?: string;
+  reference?: string;
+  id: string;
+  account: string;
+  day: string;
+  description: string;
+  kind: 'entrada' | 'fixo' | 'variável' | 'transferência';
+  destination?: string;
+  amount: number;
+}
+
+export const getLedger = () => request<{ accounts: BankAccount[]; entries: LedgerEntry[]; storage?: string; plans: PlanSeries[]; budgets: CategoryBudget[]; cards: CreditCard[]; purchases: CardPurchase[]; invoices: CardInvoice[] }>('/finance');
+export const addAccount = (account: Omit<BankAccount, 'id'>) =>
+  request<BankAccount>('/finance/accounts', { method: 'POST', body: JSON.stringify(account) });
+export const addEntry = (entry: Omit<LedgerEntry, 'id'>) =>
+  request<LedgerEntry>(entry.kind === 'transferência' ? '/finance/transfers' : '/finance/entries', { method: 'POST', body: JSON.stringify(entry) });
+
+export function editAccount(id: string, account: Omit<BankAccount, 'id'>) {
+  return request('/finance/accounts/' + encodeURIComponent(id), { method: 'PUT', body: JSON.stringify(account) });
+}
+
+export function removeAccountData(id: string, keepAccount: boolean) {
+  const path = '/finance/accounts/' + encodeURIComponent(id) + (keepAccount ? '/entries' : '');
+  return request(path, { method: 'DELETE' });
+}
+
+export interface PlanRow {
+  estimated?: boolean; settled_day?: string; settled_amount?: number;
+  method?: "debit" | "credit"; account?: string | null; card?: string | null;
+  description: string; category: string; day: string; kind: 'entrada' | 'fixo' | 'variável'; amount: number; settled?: string;
+}
+export interface PlanSeries { id: string; rows: PlanRow[] }
+export interface CategoryBudget { id: string; category: string; month: string; amount: number }
+
+export function financeAction<T = unknown>(path: string, payload: unknown, method = 'POST') {
+  return request<T>('/finance/' + path, { method, body: JSON.stringify(payload) });
+}
+
+export interface CreditCard { id: string; account?: string | null; name: string; limit: number; used: number; closing: number; due: number }
+export interface CardPurchase { id: string; card: string; day: string; first_closing: string; description: string; category: string; amount: number; installments: number; kind: 'fixo' | 'variável' }
+export interface CardInvoice { id: string; card: string; closing: string; due: string; amount: number; paid?: string; account?: string }

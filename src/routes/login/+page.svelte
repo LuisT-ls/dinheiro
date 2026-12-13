@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { goto } from '$app/navigation';
-  import { getSessionStatus, loginWithPin } from '$lib/auth';
+  import { getAccessStatus, loginWithPin } from '$lib/api';
   import Seo from '$lib/Seo.svelte';
 
   let pin = '';
@@ -10,15 +10,23 @@
   let configured = false;
   let submitting = false;
 
-  onMount(async () => {
-    const status = await getSessionStatus();
-    configured = status.configured;
-    if (status.authenticated) {
-      await goto('/');
-      return;
+  let unavailable = false;
+
+  async function checkAccess() {
+    ready = false;
+    unavailable = false;
+    try {
+      const status = await getAccessStatus();
+      configured = status.configured;
+      if (status.authenticated) await goto('/');
+    } catch {
+      unavailable = true;
+    } finally {
+      ready = true;
     }
-    ready = true;
-  });
+  }
+
+  onMount(() => { void checkAccess(); });
 
   async function submit() {
     if (!configured) {
@@ -48,7 +56,10 @@
       <span class="mx-auto grid h-14 w-14 place-items-center rounded-2xl bg-indigo-600 text-2xl font-black text-white shadow-lg shadow-indigo-200">$</span>
       <p class="eyebrow mt-6">Workspace privado</p>
       <h1 class="mt-2 text-2xl font-extrabold tracking-[-0.04em] text-slate-950">Acesso ao Dinheiro</h1>
-      {#if configured}
+      {#if unavailable}
+        <p role="alert" class="mt-2 text-sm text-rose-700">Não foi possível consultar a API de acesso.</p>
+        <button class="mt-4 font-semibold text-indigo-700" on:click={checkAccess}>Tentar novamente</button>
+      {:else if configured}
         <p class="mt-2 text-sm leading-6 text-slate-500">Digite seu PIN para abrir o painel de orçamentos.</p>
         <form class="mt-6 space-y-3 text-left" on:submit|preventDefault={submit}>
           <label><span class="field-label">PIN de acesso</span><input class="field text-center text-lg tracking-[0.3em]" type="password" inputmode="numeric" autocomplete="current-password" bind:value={pin} placeholder="••••" /></label>

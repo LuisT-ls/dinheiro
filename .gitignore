@@ -223,3 +223,4 @@ node_modules/
 .vercel/
 dist/
 .env*
+/.local/

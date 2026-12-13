@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { currencyInput } from "$lib/currencyInput";
   import { goto } from '$app/navigation';
   import { browser } from '$app/environment';
   import { onMount } from 'svelte';
@@ -700,12 +701,12 @@
                   <button type="button" class="shrink-0 rounded-lg px-2 py-1 text-xs font-bold text-slate-400 transition hover:bg-rose-50 hover:text-rose-600" aria-label={`Remover ${item.service.nome}`} on:click={() => toggleService(item.service)}>×</button>
                 </div>
                 {#if item.service.permite_peca}
-                  <label class="mt-3 block"><span class="field-label">Custo da peça (R$)</span><input class="field bg-white" type="number" min="0" step="0.01" bind:value={item.custo_peca} on:input={() => (savedQuote = null)} placeholder="0,00" /></label>
+                  <label class="mt-3 block"><span class="field-label">Custo da peça (R$)</span><input class="field bg-white" type="text" inputmode="numeric" placeholder="R$ 0,00" use:currencyInput={{ value: item.custo_peca, change: v => item.custo_peca = v ?? 0, min: 0 }} on:input={() => (savedQuote = null)} /></label>
                 {/if}
                 {#if item.service.tipo_cobranca === 'hora'}
                   <div class="mt-3 grid grid-cols-2 gap-2">
                     <label><span class="field-label">Horas estimadas</span><input class="field bg-white" type="number" min="0" step="0.5" bind:value={item.horas_estimadas} on:input={() => (savedQuote = null)} /></label>
-                    <label><span class="field-label">Taxa / hora</span><input class="field bg-white" type="number" min="0" step="0.01" bind:value={item.taxa_hora} on:input={() => (savedQuote = null)} /></label>
+                    <label><span class="field-label">Taxa / hora</span><input class="field bg-white" type="text" inputmode="numeric" placeholder="R$ 0,00" use:currencyInput={{ value: item.taxa_hora, change: v => item.taxa_hora = v ?? null, min: 0 }} on:input={() => (savedQuote = null)} /></label>
                   </div>
                 {/if}
                 <div class="mt-3 flex justify-between gap-3 border-t border-slate-200 pt-2 text-xs"><span class="text-slate-500">Subtotal do item</span><span class="font-extrabold text-slate-800">{money(calculateLabor(item) + (Number(item.custo_peca) || 0))}</span></div>
@@ -716,8 +717,8 @@
 
         <div class="space-y-3 border-t border-slate-100 pt-4">
           <div class="grid grid-cols-2 gap-2">
-            <label><span class="field-label">Desconto (R$)</span><input class="field" type="number" min="0" step="0.01" bind:value={discount} on:input={() => (savedQuote = null)} /></label>
-            <label><span class="field-label">Deslocamento (R$)</span><input class="field" type="number" min="0" step="0.01" bind:value={travelFee} on:input={() => (savedQuote = null)} /></label>
+            <label><span class="field-label">Desconto (R$)</span><input class="field" type="text" inputmode="numeric" placeholder="R$ 0,00" use:currencyInput={{ value: discount, change: v => discount = v ?? 0, min: 0 }} on:input={() => (savedQuote = null)} /></label>
+            <label><span class="field-label">Deslocamento (R$)</span><input class="field" type="text" inputmode="numeric" placeholder="R$ 0,00" use:currencyInput={{ value: travelFee, change: v => travelFee = v ?? 0, min: 0 }} on:input={() => (savedQuote = null)} /></label>
           </div>
           <label class="block"><span class="field-label">Observações / prazo</span><textarea class="field min-h-20 resize-y" bind:value={observations} on:input={() => (savedQuote = null)} placeholder="Prazo, condições ou observações para o cliente"></textarea></label>
           <div class="space-y-2 text-sm">

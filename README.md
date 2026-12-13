@@ -28,10 +28,10 @@ npm run dev
 ```
 
 O Vite encaminha `/api` para `http://127.0.0.1:8000` durante o desenvolvimento.
-Para ativar o acesso pessoal, configure `APP_ACCESS_PIN` antes do build/deploy
-na Vercel. O PIN é embutido no bundle do frontend e a sessão fica salva no
-`localStorage`; isso é uma proteção simples para uso pessoal, não uma autenticação
-forte para dados sensíveis.
+Mantenha a API e o Vite em execução em terminais separados. Para habilitar o
+login com PIN, defina `APP_ACCESS_PIN` no arquivo `.env` na raiz do projeto
+e reinicie a API. O backend valida o PIN e mantém a sessão em um cookie HttpOnly.
+Em desenvolvimento local, sem PIN configurado, a aplicação abre diretamente.
 
 ## Git
 
@@ -40,3 +40,8 @@ git add .
 git commit -m "feat: add client-side PDF export and PIN access guard"
 git push origin main
 ```
+
+Para usar o financeiro local sem credenciais Firebase, adicione
+`FINANCE_LOCAL_STORAGE=1` ao `.env` e reinicie a API. Os registros ficam em
+`.local/finance.sqlite3`. Ao configurar o Firestore, os dados do SQLite
+continuam no computador e a aplicação passa a consultar o Firestore.
