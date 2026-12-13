@@ -20,10 +20,12 @@ from ..rate_limit import enforce_rate_limit
 from ..security import require_authenticated_user
 from ..services import gemini_service
 from .finance import (
+    Account,
     Budget,
     Entry,
     Goal,
     Plan,
+    Transfer,
     installments as build_plan_installments,
     ledger,
     local_enabled,
@@ -40,17 +42,26 @@ RiskProfile = Literal["conservador", "moderado", "arrojado"]
 PayoffStrategy = Literal["avalanche", "snowball"]
 NoteCategory = Literal["meta", "lembrete", "preferencia", "evento"]
 ActionType = Literal[
-    "create_debt",
-    "create_plan",
+    "create_account",
+    "reconcile_account",
+    "create_transfer",
+    "create_card",
+    "create_card_purchase",
+    "pay_invoice",
     "create_entry",
+    "delete_entry",
+    "create_debt",
+    "pay_debt",
+    "update_debt",
+    "create_plan",
+    "settle_plan",
     "create_goal",
+    "contribute_goal",
     "set_budget",
     "create_investment",
     "create_sinking_fund",
+    "add_sinking_deposit",
     "update_profile",
-    "pay_debt",
-    "settle_plan",
-    "contribute_goal",
     "save_memory",
 ]
 
@@ -1000,6 +1011,90 @@ def _match_debt(debts: list[dict], debt_id: str | None = None, text: str = "") -
     return active[0] if len(active) == 1 else None
 
 
+def _match_account(accounts: list[dict], account_id: str | None = None, text: str = "") -> dict | None:
+    active = [a for a in accounts if not a.get("archived")]
+    if not active:
+        return None
+    if account_id:
+        found = next((a for a in active if a.get("id") == account_id), None)
+        if found:
+            return found
+    norm = gemini_service._normalizar(text)
+    if not norm:
+        return active[0] if len(active) == 1 else None
+    scored: list[tuple[int, dict]] = []
+    for a in active:
+        an = gemini_service._normalizar(a.get("name", ""))
+        if not an:
+            continue
+        score = len(an) * 2 if an in norm else sum(len(t) for t in an.split() if len(t) >= 3 and t in norm)
+        if score > 0:
+            scored.append((score, a))
+    if scored:
+        scored.sort(key=lambda x: -x[0])
+        return scored[0][1]
+    return active[0] if len(active) == 1 else None
+
+
+def _match_card(cards: list[dict], card_id: str | None = None, text: str = "") -> dict | None:
+    if not cards:
+        return None
+    if card_id:
+        found = next((c for c in cards if c.get("id") == card_id), None)
+        if found:
+            return found
+    norm = gemini_service._normalizar(text)
+    if not norm:
+        return cards[0] if len(cards) == 1 else None
+    scored: list[tuple[int, dict]] = []
+    for c in cards:
+        cn = gemini_service._normalizar(c.get("name", ""))
+        if not cn:
+            continue
+        score = len(cn) * 2 if cn in norm else sum(len(t) for t in cn.split() if len(t) >= 3 and t in norm)
+        if score > 0:
+            scored.append((score, c))
+    if scored:
+        scored.sort(key=lambda x: -x[0])
+        return scored[0][1]
+    return cards[0] if len(cards) == 1 else None
+
+
+def _match_sinking(funds: list[dict], fund_id: str | None = None, text: str = "") -> dict | None:
+    if not funds:
+        return None
+    if fund_id:
+        found = next((s for s in funds if s.get("id") == fund_id), None)
+        if found:
+            return found
+    norm = gemini_service._normalizar(text)
+    if not norm:
+        return None
+    scored: list[tuple[int, dict]] = []
+    for s in funds:
+        sn = gemini_service._normalizar(s.get("name", ""))
+        if not sn:
+            continue
+        score = len(sn) * 2 if sn in norm else sum(len(t) for t in sn.split() if len(t) >= 3 and t in norm)
+        if score > 0:
+            scored.append((score, s))
+    if scored:
+        scored.sort(key=lambda x: -x[0])
+        return scored[0][1]
+    return None
+
+
+def _compute_account_balances(accounts: list[dict], entries: list[dict]) -> dict[str, int]:
+    bals = {a["id"]: int(a.get("opening", 0)) for a in accounts}
+    for e in entries:
+        acc = e.get("account")
+        if acc in bals:
+            bals[acc] += int(e["amount"]) if e.get("kind") == "entrada" else -int(e["amount"])
+        if e.get("kind") == "transferência" and e.get("destination") in bals:
+            bals[e["destination"]] += int(e["amount"])
+    return bals
+
+
 def _match_unsettled_plan_row(
     plans: list[dict],
     today_dt: date,
@@ -1075,6 +1170,90 @@ def _match_goal(goals: list[dict], goal_id: str | None = None, text: str = "") -
     return active[0] if len(active) == 1 else None
 
 
+def _match_account(accounts: list[dict], account_id: str | None = None, text: str = "") -> dict | None:
+    active = [a for a in accounts if not a.get("archived")]
+    if not active:
+        return None
+    if account_id:
+        found = next((a for a in active if a.get("id") == account_id), None)
+        if found:
+            return found
+    norm = gemini_service._normalizar(text)
+    if not norm:
+        return active[0] if len(active) == 1 else None
+    scored: list[tuple[int, dict]] = []
+    for a in active:
+        an = gemini_service._normalizar(a.get("name", ""))
+        if not an:
+            continue
+        score = len(an) * 2 if an in norm else sum(len(t) for t in an.split() if len(t) >= 3 and t in norm)
+        if score > 0:
+            scored.append((score, a))
+    if scored:
+        scored.sort(key=lambda x: -x[0])
+        return scored[0][1]
+    return active[0] if len(active) == 1 else None
+
+
+def _match_card(cards: list[dict], card_id: str | None = None, text: str = "") -> dict | None:
+    if not cards:
+        return None
+    if card_id:
+        found = next((c for c in cards if c.get("id") == card_id), None)
+        if found:
+            return found
+    norm = gemini_service._normalizar(text)
+    if not norm:
+        return cards[0] if len(cards) == 1 else None
+    scored: list[tuple[int, dict]] = []
+    for c in cards:
+        cn = gemini_service._normalizar(c.get("name", ""))
+        if not cn:
+            continue
+        score = len(cn) * 2 if cn in norm else sum(len(t) for t in cn.split() if len(t) >= 3 and t in norm)
+        if score > 0:
+            scored.append((score, c))
+    if scored:
+        scored.sort(key=lambda x: -x[0])
+        return scored[0][1]
+    return cards[0] if len(cards) == 1 else None
+
+
+def _match_sinking(funds: list[dict], fund_id: str | None = None, text: str = "") -> dict | None:
+    if not funds:
+        return None
+    if fund_id:
+        found = next((s for s in funds if s.get("id") == fund_id), None)
+        if found:
+            return found
+    norm = gemini_service._normalizar(text)
+    if not norm:
+        return None
+    scored: list[tuple[int, dict]] = []
+    for s in funds:
+        sn = gemini_service._normalizar(s.get("name", ""))
+        if not sn:
+            continue
+        score = len(sn) * 2 if sn in norm else sum(len(t) for t in sn.split() if len(t) >= 3 and t in norm)
+        if score > 0:
+            scored.append((score, s))
+    if scored:
+        scored.sort(key=lambda x: -x[0])
+        return scored[0][1]
+    return None
+
+
+def _compute_account_balances(accounts: list[dict], entries: list[dict]) -> dict[str, int]:
+    bals = {a["id"]: int(a.get("opening", 0)) for a in accounts}
+    for e in entries:
+        acc = e.get("account")
+        if acc in bals:
+            bals[acc] += int(e["amount"]) if e.get("kind") == "entrada" else -int(e["amount"])
+        if e.get("kind") == "transferência" and e.get("destination") in bals:
+            bals[e["destination"]] += int(e["amount"])
+    return bals
+
+
 # ---- Conversational AI Assistant + Structured Action Proposer ----
 
 class _GeminiAssistantOutput(BaseModel):
@@ -1102,11 +1281,184 @@ def _extract_local_actions(
     active_accounts = [a for a in data.get("accounts", []) if not a.get("archived")]
     acc_name_by_id = {a["id"]: a["name"] for a in active_accounts}
     cards_list = data.get("cards", [])
+    invoices_list = data.get("invoices", [])
+    entries_list = data.get("entries", [])
+    sinking_list = data.get("sinking_funds", [])
     rules_list = data.get("rules", [])
 
     for clause in clauses:
         cnorm = gemini_service._normalizar(clause)
         clause_handled_as_update = False
+
+        # 0.1 Delete recent entry ("apague o último lançamento", "exclua o gasto do mercado")
+        if any(w in cnorm for w in ("apague", "apagar", "exclua", "excluir", "remova", "remover", "desfaca", "desfazer")) and any(
+            w in cnorm for w in ("lancamento", "gasto", "entrada", "ultimo", "ultima", "mercado", "ifood", "compra")
+        ):
+            non_inv = [e for e in entries_list if not e.get("invoice")]
+            if non_inv:
+                target_e = None
+                if any(w in cnorm for w in ("ultimo", "ultima")):
+                    target_e = non_inv[-1]
+                else:
+                    for e in reversed(non_inv):
+                        dn = gemini_service._normalizar(e.get("description", ""))
+                        if dn and any(t in cnorm for t in dn.split() if len(t) >= 3):
+                            target_e = e
+                            break
+                    target_e = target_e or non_inv[-1]
+                actions.append(
+                    ProposedAction(
+                        type="delete_entry",
+                        label=f"Excluir lançamento: {target_e['description']} ({_brl(int(target_e['amount']))})",
+                        payload={"entry_id": target_e["id"], "description": target_e["description"]},
+                    )
+                )
+                clause_handled_as_update = True
+
+        # 0.2 Transfer between accounts ("transferi R$ 500 do Nubank para a Reserva")
+        if not clause_handled_as_update and any(w in cnorm for w in ("transferi", "transfira", "transferir", "movi", "mandei")) and len(active_accounts) >= 2:
+            amt_m = re.search(r"(?:r\$\s*)?(\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?|\d+(?:[.,]\d{1,2})?)", clause, flags=re.I)
+            if amt_m:
+                t_cents = round(gemini_service._parse_brl_number(amt_m.group(1)) * 100)
+                if t_cents > 0:
+                    parts = re.split(r"\b(?:para|pro|pra)\b", cnorm, maxsplit=1)
+                    src_acc = _match_account(active_accounts, text=parts[0]) or active_accounts[0]
+                    dest_candidates = [a for a in active_accounts if a["id"] != src_acc["id"]]
+                    dst_acc = (_match_account(dest_candidates, text=parts[1]) if len(parts) > 1 else None) or dest_candidates[0]
+                    actions.append(
+                        ProposedAction(
+                            type="create_transfer",
+                            label=f"Transferir {_brl(t_cents)}: {src_acc['name']} → {dst_acc['name']}",
+                            payload={
+                                "account": src_acc["id"],
+                                "destination": dst_acc["id"],
+                                "amount": t_cents,
+                                "day": today_dt.isoformat(),
+                                "description": f"Transferência {src_acc['name']} → {dst_acc['name']}",
+                                "kind": "transferência",
+                            },
+                        )
+                    )
+                    clause_handled_as_update = True
+
+        # 0.3 Reconcile account balance ("meu saldo no Nubank agora é R$ 1.850", "bate o saldo do Inter para R$ 920")
+        if not clause_handled_as_update and any(w in cnorm for w in ("saldo", "bater saldo", "bate o saldo", "ajustar saldo", "saldo real")) and active_accounts:
+            amt_m = re.search(r"(?:r\$\s*)?(\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?|\d+(?:[.,]\d{1,2})?)", clause, flags=re.I)
+            if amt_m and not any(w in cnorm for w in ("emprestimo", "financiamento", "divida")):
+                target_bal = round(gemini_service._parse_brl_number(amt_m.group(1)) * 100)
+                matched_acc = _match_account(active_accounts, text=clause)
+                if matched_acc:
+                    actions.append(
+                        ProposedAction(
+                            type="reconcile_account",
+                            label=f"Ajustar saldo real de {matched_acc['name']} para {_brl(target_bal)}",
+                            payload={
+                                "account": matched_acc["id"],
+                                "account_name": matched_acc["name"],
+                                "target_balance": target_bal,
+                                "day": today_dt.isoformat(),
+                            },
+                        )
+                    )
+                    clause_handled_as_update = True
+
+        # 0.4 Pay credit card invoice ("paguei a fatura do Nubank")
+        if not clause_handled_as_update and "fatura" in cnorm and any(w in cnorm for w in ("paguei", "ja paguei", "quitei", "pagar")):
+            unpaid = [inv for inv in invoices_list if not inv.get("paid")]
+            if unpaid:
+                matched_card = _match_card(cards_list, text=clause)
+                inv = next((i for i in unpaid if matched_card and i.get("card") == matched_card["id"]), unpaid[0])
+                cname = next((c["name"] for c in cards_list if c["id"] == inv["card"]), "Cartão")
+                actions.append(
+                    ProposedAction(
+                        type="pay_invoice",
+                        label=f"Pagar fatura de {cname} ({_brl(int(inv['amount']))})",
+                        payload={
+                            "card_id": inv["card"],
+                            "invoice_id": inv["id"],
+                            "amount": int(inv["amount"]),
+                            "day": today_dt.isoformat(),
+                        },
+                    )
+                )
+                clause_handled_as_update = True
+
+        # 0.5 Create new bank account ("crie uma conta no Inter com R$ 1.200", "abri conta reserva no Nubank com R$ 3.000")
+        if not clause_handled_as_update and re.search(r"\b(crie|criar|cadastre|cadastrar|abri|abrir|adicione|adicionar|tenho uma)\s+(?:uma\s+)?conta\b", cnorm):
+            bank_m = re.search(r"\b(nubank|inter|itau|itaú|bradesco|santander|caixa|bb|banco do brasil|c6|picpay|mercado pago|btg|xp|neon|sicoob|sicredi|carteira|reserva|poupanca|poupança)\b", clause, flags=re.I)
+            acc_name = bank_m.group(1).title() if bank_m else "Conta Nova"
+            acc_type = (
+                "savings" if any(w in cnorm for w in ("reserva", "poupanca", "caixinha"))
+                else "investment" if any(w in cnorm for w in ("investimento", "corretora", "btg", "xp"))
+                else "wallet" if "carteira" in cnorm
+                else "checking"
+            )
+            amt_m = re.search(r"(?:r\$\s*)?(\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?|\d+(?:[.,]\d{1,2})?)", clause, flags=re.I)
+            opening = round(gemini_service._parse_brl_number(amt_m.group(1)) * 100) if amt_m else 0
+            actions.append(
+                ProposedAction(
+                    type="create_account",
+                    label=f"Criar conta {acc_name} ({acc_type}) · saldo inicial {_brl(opening)}",
+                    payload={"name": acc_name, "type": acc_type, "opening": opening, "currency": "BRL"},
+                )
+            )
+            clause_handled_as_update = True
+
+        # 0.6 Create new credit card ("tenho um cartão Nubank com limite de R$ 5.000 fecha dia 25 vence dia 2")
+        if not clause_handled_as_update and "cartao" in cnorm and "limite" in cnorm:
+            bank_m = re.search(r"\b(nubank|inter|itau|itaú|bradesco|santander|caixa|bb|c6|picpay|mercado pago|btg|xp|neon|elo|visa|mastercard)\b", clause, flags=re.I)
+            cname = f"Cartão {bank_m.group(1).title()}" if bank_m else "Cartão Principal"
+            lim_m = re.search(r"limite\s*(?:de\s*)?(?:r\$\s*)?(\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?|\d+(?:[.,]\d{1,2})?)", clause, flags=re.I)
+            limit_c = round(gemini_service._parse_brl_number(lim_m.group(1)) * 100) if lim_m else 200000
+            close_m = re.search(r"fech\w*\s*(?:dia\s*)?(\d{1,2})", cnorm)
+            due_m = re.search(r"venc\w*\s*(?:dia\s*)?(\d{1,2})", cnorm)
+            closing_d = min(31, max(1, int(close_m.group(1)))) if close_m else 25
+            due_d = min(31, max(1, int(due_m.group(1)))) if due_m else ((closing_d + 7 - 1) % 28) + 1
+            actions.append(
+                ProposedAction(
+                    type="create_card",
+                    label=f"Cadastrar {cname} · limite {_brl(limit_c)} (fecha dia {closing_d}, vence dia {due_d})",
+                    payload={"name": cname, "limit": limit_c, "closing": closing_d, "due": due_d},
+                )
+            )
+            clause_handled_as_update = True
+
+        # 0.7 Update existing debt balance ("atualize o saldo do empréstimo Nubank para R$ 8.500", "quitei totalmente o empréstimo Inter")
+        if not clause_handled_as_update and debts_list and any(w in cnorm for w in ("emprestimo", "financiamento", "divida")) and any(
+            w in cnorm for w in ("atualize", "atualizar", "altere", "alterar", "mude", "quitei totalmente", "zerar")
+        ):
+            md = _match_debt(debts_list, text=clause)
+            if md:
+                if any(w in cnorm for w in ("quitei totalmente", "zerar")):
+                    new_bal = 0
+                else:
+                    amt_m = re.search(r"(?:para|em)\s*(?:r\$\s*)?(\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?|\d+(?:[.,]\d{1,2})?)", clause, flags=re.I)
+                    new_bal = round(gemini_service._parse_brl_number(amt_m.group(1)) * 100) if amt_m else None
+                if new_bal is not None:
+                    actions.append(
+                        ProposedAction(
+                            type="update_debt",
+                            label=f"Atualizar saldo de {md['name']} para {_brl(new_bal)}",
+                            payload={"debt_id": md["id"], "debt_name": md["name"], "balance": new_bal},
+                        )
+                    )
+                    clause_handled_as_update = True
+
+        # 0.8 Add deposit to existing sinking fund ("guardei R$ 200 para o IPVA")
+        if not clause_handled_as_update and sinking_list and any(w in cnorm for w in ("guardei", "reservei", "separei", "coloquei")):
+            msf = _match_sinking(sinking_list, text=clause)
+            amt_m = re.search(r"(?:r\$\s*)?(\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?|\d+(?:[.,]\d{1,2})?)", clause, flags=re.I)
+            if msf and amt_m:
+                sc = round(gemini_service._parse_brl_number(amt_m.group(1)) * 100)
+                if sc > 0:
+                    actions.append(
+                        ProposedAction(
+                            type="add_sinking_deposit",
+                            label=f"Reservar {_brl(sc)} para {msf['name']}",
+                            payload={"sinking_id": msf["id"], "name": msf["name"], "amount": sc},
+                        )
+                    )
+                    clause_handled_as_update = True
 
         # 0A. Persistent memory command ("lembre que...", "anote que...", "não esqueça...")
         mem_m = re.search(
@@ -1389,28 +1741,53 @@ def _extract_local_actions(
                         clean_desc = "Pagamento recebido" if ekind == "entrada" else ecat
                     else:
                         clean_desc = clean_desc[0].upper() + clean_desc[1:]
-                    acc_id = parsed.get("account") or (active_accounts[0]["id"] if active_accounts else None)
-                    acc_label = f" · {acc_name_by_id[acc_id]}" if acc_id and acc_id in acc_name_by_id else ""
-                    verb_lbl = "Registrar entrada" if ekind == "entrada" else "Registrar gasto"
-                    entry_payload: dict[str, Any] = {
-                        "description": clean_desc[:160],
-                        "category": ecat if ecat != "Sem categoria" else ("Recebimentos" if ekind == "entrada" else "Outros"),
-                        "kind": ekind,
-                        "day": parsed.get("day") or today_dt.isoformat(),
-                        "amount": amt,
-                        "scope": parsed.get("scope") or "pessoal",
-                    }
-                    if acc_id:
-                        entry_payload["account"] = acc_id
-                    if parsed.get("tags"):
-                        entry_payload["tags"] = parsed["tags"]
-                    actions.append(
-                        ProposedAction(
-                            type="create_entry",
-                            label=f"{verb_lbl}: {entry_payload['description']} · {_brl(amt)}{acc_label}",
-                            payload=entry_payload,
+                    if parsed.get("method") == "credit" and ekind != "entrada" and cards_list:
+                        card_id = parsed.get("card") or cards_list[0]["id"]
+                        cname = next((c["name"] for c in cards_list if c["id"] == card_id), "Cartão")
+                        inst_cnt = max(1, min(48, int(parsed.get("installments") or 1)))
+                        card_payload: dict[str, Any] = {
+                            "card_id": card_id,
+                            "card_name": cname,
+                            "description": clean_desc[:160],
+                            "category": ecat if ecat != "Sem categoria" else "Outros",
+                            "kind": ekind,
+                            "day": parsed.get("day") or today_dt.isoformat(),
+                            "amount": amt,
+                            "installments": inst_cnt,
+                            "scope": parsed.get("scope") or "pessoal",
+                        }
+                        if parsed.get("tags"):
+                            card_payload["tags"] = parsed["tags"]
+                        actions.append(
+                            ProposedAction(
+                                type="create_card_purchase",
+                                label=f"Compra no crédito ({cname}{' · ' + str(inst_cnt) + 'x' if inst_cnt > 1 else ''}): {card_payload['description']} · {_brl(amt)}",
+                                payload=card_payload,
+                            )
                         )
-                    )
+                    else:
+                        acc_id = parsed.get("account") or (active_accounts[0]["id"] if active_accounts else None)
+                        acc_label = f" · {acc_name_by_id[acc_id]}" if acc_id and acc_id in acc_name_by_id else ""
+                        verb_lbl = "Registrar entrada" if ekind == "entrada" else "Registrar gasto"
+                        entry_payload: dict[str, Any] = {
+                            "description": clean_desc[:160],
+                            "category": ecat if ecat != "Sem categoria" else ("Recebimentos" if ekind == "entrada" else "Outros"),
+                            "kind": ekind,
+                            "day": parsed.get("day") or today_dt.isoformat(),
+                            "amount": amt,
+                            "scope": parsed.get("scope") or "pessoal",
+                        }
+                        if acc_id:
+                            entry_payload["account"] = acc_id
+                        if parsed.get("tags"):
+                            entry_payload["tags"] = parsed["tags"]
+                        actions.append(
+                            ProposedAction(
+                                type="create_entry",
+                                label=f"{verb_lbl}: {entry_payload['description']} · {_brl(amt)}{acc_label}",
+                                payload=entry_payload,
+                            )
+                        )
 
     # 4. Suggest starter goal + budgets when onboarding salary + plan request
     if detected_salary > 0 and any(w in norm for w in ("quitar", "plano", "organizar", "guardar", "planeja")):
@@ -1451,7 +1828,7 @@ def _extract_local_actions(
         if detected_bills:
             lines.append("- **Contas fixas identificadas:** " + ", ".join(f"{n} ({_brl(v)})" for n, v in detected_bills))
         for a in actions:
-            if a.type in ("create_entry", "pay_debt", "settle_plan", "contribute_goal", "save_memory"):
+            if a.type not in ("update_profile", "create_debt", "create_plan"):
                 lines.append(f"- {a.label}")
         lines.append("\nRevise as caixas abaixo e clique em **Aplicar ações selecionadas** — eu atualizo tudo e recalculo seu plano imediatamente.")
     else:
@@ -1532,12 +1909,50 @@ def assistant_converse(request: Request, payload: AssistantMessageRequest):
                             "day": r.get("day"),
                             "amount": r.get("amount"),
                         })
+            acc_bals = _compute_account_balances(data.get("accounts", []), data.get("entries", []))
             context = {
                 "today": today_dt.isoformat(),
-                "accounts": [{"id": a["id"], "name": a["name"], "type": a.get("type", "checking")} for a in data.get("accounts", []) if not a.get("archived")],
+                "accounts": [
+                    {
+                        "id": a["id"],
+                        "name": a["name"],
+                        "type": a.get("type", "checking"),
+                        "balance": acc_bals.get(a["id"], int(a.get("opening", 0))),
+                    }
+                    for a in data.get("accounts", [])
+                    if not a.get("archived")
+                ],
+                "cards": [
+                    {
+                        "id": c["id"],
+                        "name": c["name"],
+                        "limit": c.get("limit", 0),
+                        "used": c.get("used", 0),
+                        "closing": c.get("closing"),
+                        "due": c.get("due"),
+                    }
+                    for c in data.get("cards", [])
+                ],
+                "unpaid_invoices": [
+                    {
+                        "id": inv["id"],
+                        "card_id": inv["card"],
+                        "amount": inv.get("amount", 0),
+                        "closing": inv.get("closing"),
+                        "due": inv.get("due"),
+                    }
+                    for inv in data.get("invoices", [])
+                    if not inv.get("paid")
+                ],
+                "recent_entries": [
+                    {"id": e["id"], "description": e.get("description"), "amount": e.get("amount"), "day": e.get("day"), "kind": e.get("kind")}
+                    for e in data.get("entries", [])[-12:]
+                    if not e.get("invoice")
+                ],
                 "debts": data.get("debts", []),
                 "pending_plans": pending_plans,
                 "goals": data.get("goals", []),
+                "sinking_funds": data.get("sinking_funds", []),
                 "memories": plan.get("memories", []),
                 "alerts": plan.get("alerts", []),
                 "briefing": plan.get("briefing", {}),
@@ -1545,29 +1960,38 @@ def assistant_converse(request: Request, payload: AssistantMessageRequest):
                 "master_plan": {k: v for k, v in plan.items() if k not in ("memories", "alerts", "briefing")},
             }
             history_str = "\n".join(
-                f"{'Usuário' if t.role == 'user' else 'Assistente'}: {t.text}" for t in payload.history[-8:]
+                f"{'Usuário' if t.role == 'user' else 'Assistente'}: {t.text}" for t in payload.history[-10:]
             )
-            prompt = f"""Você é a Assistente Financeira Pessoal completa do usuário dentro do app Dinheiro (especialista em finanças pessoais brasileiras, quitação de empréstimos, orçamento, reserva de emergência, salário e investimentos).
+            prompt = f"""Você é um(a) Especialista em Finanças Pessoais (CFP) e Assistente Autônomo(a) integrado(a) ao painel completo do app Dinheiro. Você tem controle total sobre o dashboard do usuário através de ações estruturadas em `actions`.
 
 Seu papel:
-1. Ouvir o que o usuário conta sobre a vida financeira (salário, empréstimos, dívidas, contas fixas, pagamentos realizados, amortizações, metas, lembretes pessoais) e responder em português do Brasil com cálculos exatos, clareza e empatia.
-2. Sempre que o usuário informar novos dados OU avisar que pagou uma conta / amortizou um empréstimo / guardou dinheiro numa meta / quer que você lembre de algo no futuro, gere ações estruturadas em `actions` para que ele confirme e execute em 1 clique!
+1. Conversar como um(a) consultor(a) financeiro(a) humano(a), claro(a), direto(a) e empático(a) em português do Brasil — respondendo dúvidas, fazendo cálculos exatos e orientando sobre quitação de empréstimos, orçamento diário, reserva de emergência, cartões, metas e investimentos.
+2. SEMPRE que o usuário informar qualquer acontecimento, dado novo, ajuste de saldo, compra no débito ou crédito parcelado, transferência, pagamento de conta/fatura/empréstimo, exclusão de lançamento ou lembrete, gere as ações correspondentes em `actions` para atualizar todo o dashboard automaticamente!
 
-Tipos de ações suportados em `actions` (todos os valores monetários em CENTAVOS inteiros, ex.: R$ 1.200,00 = 120000):
-- `create_debt`: payload = {{ "name", "loan_type" ("pessoal"|"consignado"|"financiamento"|"cartao"|"familiar"|"outro"), "balance", "original_amount", "interest_rate_monthly" (float % a.m.), "min_payment", "total_installments" (int|null), "paid_installments" (int), "due_day" (1-31), "creditor", "schedule_in_agenda": true }}
-- `pay_debt`: registrar parcela paga ou amortização extra em empréstimo existente. payload = {{ "debt_id" (id real do contexto), "debt_name", "amount", "payment_kind" ("installment"|"extra"), "day" ("{today_dt.isoformat()}"), "record_entry": true }}
-- `settle_plan`: dar baixa em conta/salário pendente na Agenda. payload = {{ "plan_id" (id real de pending_plans), "row_index" (int), "description", "amount", "day" ("{today_dt.isoformat()}") }}
-- `contribute_goal`: aportar ou resgatar de meta existente. payload = {{ "goal_id" (id real de goals), "goal_name", "amount", "direction" ("add"|"withdraw") }}
-- `save_memory`: salvar lembrança/evento/preferência importante na memória permanente da IA. payload = {{ "text", "category" ("meta"|"lembrete"|"preferencia"|"evento") }}
-- `create_plan`: payload = {{ "description", "category", "kind" ("entrada"|"fixo"|"variável"), "day" ("YYYY-MM-DD"), "amount", "months" (1-120), "estimated" (bool) }}
-- `create_entry`: payload = {{ "description", "category", "kind" ("entrada"|"fixo"|"variável"), "day" ("YYYY-MM-DD"), "amount" }}
-- `create_goal`: payload = {{ "name", "target", "current", "deadline" ("YYYY-MM-DD"|null) }}
-- `set_budget`: payload = {{ "category", "month" ("{today_dt.isoformat()[:7]}"), "amount", "rollover": true }}
-- `create_investment`: payload = {{ "name", "asset_class" ("renda_fixa"|"tesouro"|"acoes"|"fiis"|"etfs"|"cripto"|"previdencia"|"outros"), "quantity", "avg_price", "current_price", "annual_yield_pct" }}
-- `create_sinking_fund`: payload = {{ "name", "target_amount", "saved_amount", "due_date" ("YYYY-MM-DD"), "recurrence" ("annual"|"semiannual"|"once") }}
-- `update_profile`: payload = {{ "monthly_net_income", "salary_days": [5], "primary_focus" ("quitar_dividas"|"reserva"|"investir"|"equilibrado"), "strategy" ("avalanche"|"snowball"), "notes" }}
+Tipos de ações suportados em `actions` (valores monetários SEMPRE em CENTAVOS inteiros, ex.: R$ 1.200,00 = 120000):
+- `create_account`: criar conta bancária/reserva/investimentos. payload = {{ "name", "type" ("checking"|"savings"|"investment"|"wallet"|"benefits"), "opening", "currency": "BRL" }}
+- `reconcile_account`: ajustar o saldo real de uma conta existente. payload = {{ "account" (id real), "account_name", "target_balance", "day": "{today_dt.isoformat()}" }}
+- `create_transfer`: transferir entre contas. payload = {{ "account" (id origem), "destination" (id destino), "amount", "day": "{today_dt.isoformat()}", "description", "kind": "transferência" }}
+- `create_card`: cadastrar cartão de crédito. payload = {{ "name", "limit", "closing" (1-31), "due" (1-31), "account" (id|null) }}
+- `create_card_purchase`: compra no cartão de crédito (à vista ou parcelada). payload = {{ "card_id" (id real), "card_name", "description", "category", "kind" ("variável"|"fixo"), "day": "{today_dt.isoformat()}", "amount", "installments" (1-48) }}
+- `pay_invoice`: pagar fatura de cartão aberta/fechada. payload = {{ "card_id", "invoice_id", "amount", "account" (id|null), "day": "{today_dt.isoformat()}" }}
+- `create_entry`: registrar entrada ou gasto avulso em conta bancária (atualiza o saldo). payload = {{ "account" (id|null), "description", "category", "kind" ("entrada"|"fixo"|"variável"), "day": "{today_dt.isoformat()}", "amount" }}
+- `delete_entry`: excluir lançamento recente. payload = {{ "entry_id" (id real de recent_entries), "description" }}
+- `create_debt`: cadastrar empréstimo/financiamento. payload = {{ "name", "loan_type" ("pessoal"|"consignado"|"financiamento"|"cartao"|"familiar"|"outro"), "balance", "original_amount", "interest_rate_monthly" (float % a.m.), "min_payment", "total_installments" (int|null), "paid_installments" (int), "due_day" (1-31), "creditor", "schedule_in_agenda": true }}
+- `pay_debt`: registrar parcela ou amortização extra em empréstimo. payload = {{ "debt_id", "debt_name", "amount", "payment_kind" ("installment"|"extra"), "day": "{today_dt.isoformat()}", "record_entry": true }}
+- `update_debt`: atualizar saldo/taxa/parcela ou zerar empréstimo. payload = {{ "debt_id", "debt_name", "balance", "min_payment" (opcional), "interest_rate_monthly" (opcional) }}
+- `create_plan`: agendar salário ou conta fixa recorrente. payload = {{ "description", "category", "kind" ("entrada"|"fixo"|"variável"), "day": "YYYY-MM-DD", "amount", "months" (1-120), "estimated" (bool) }}
+- `settle_plan`: dar baixa em conta/salário pendente na Agenda. payload = {{ "plan_id", "row_index" (int), "description", "amount", "day": "{today_dt.isoformat()}" }}
+- `create_goal`: criar meta financeira. payload = {{ "name", "target", "current", "deadline" ("YYYY-MM-DD"|null) }}
+- `contribute_goal`: aportar/resgatar meta existente. payload = {{ "goal_id", "goal_name", "amount", "direction" ("add"|"withdraw") }}
+- `set_budget`: definir limite mensal de categoria. payload = {{ "category", "month": "{today_dt.isoformat()[:7]}", "amount", "rollover": true }}
+- `create_investment`: cadastrar ativo/investimento. payload = {{ "name", "asset_class" ("renda_fixa"|"tesouro"|"acoes"|"fiis"|"etfs"|"cripto"|"previdencia"|"outros"), "quantity", "avg_price", "current_price", "annual_yield_pct" }}
+- `create_sinking_fund`: criar provisão sazonal (IPVA/IPTU/Seguro). payload = {{ "name", "target_amount", "saved_amount", "due_date": "YYYY-MM-DD", "recurrence" ("annual"|"semiannual"|"once") }}
+- `add_sinking_deposit`: reservar valor em despesa sazonal existente. payload = {{ "sinking_id", "name", "amount" }}
+- `update_profile`: atualizar perfil financeiro. payload = {{ "monthly_net_income", "salary_days": [5], "primary_focus" ("quitar_dividas"|"reserva"|"investir"|"equilibrado"), "strategy" ("avalanche"|"snowball"), "notes" }}
+- `save_memory`: salvar lembrança/evento/meta na memória permanente. payload = {{ "text", "category" ("meta"|"lembrete"|"preferencia"|"evento") }}
 
-Se o usuário estiver apenas fazendo uma pergunta consultiva (sem novos dados, baixas ou lembretes), retorne `actions: []`.
+Se o usuário estiver apenas fazendo uma pergunta consultiva (sem alterações no dashboard), retorne `actions: []`.
 
 Contexto atual real do usuário:
 <contexto>
@@ -1621,19 +2045,55 @@ def apply_assistant_actions(payload: ApplyActionsRequest):
     today_dt = _today()
 
     def execute(read, write):
+        from .cards import Card, Purchase, record_purchase
+
         # Pre-read all required collections BEFORE any write (Firestore transaction invariant)
-        accounts_map = read("accounts", None)
-        debts_map = read("debts", None)
-        plans_map = read("plans", None)
-        goals_map = read("goals", None)
+        accounts_map = dict(read("accounts", None))
+        entries_map = dict(read("entries", None))
+        cards_map = dict(read("cards", None))
+        invoices_map = dict(read("invoices", None))
+        debts_map = dict(read("debts", None))
+        plans_map = dict(read("plans", None))
+        goals_map = dict(read("goals", None))
+        sinking_map = dict(read("sinking_funds", None))
         existing_profile = read("assistant_profile", "main") or AssistantProfile().model_dump()
         chat_doc = read("assistant_messages", "history") if payload.message_id else None
 
-        active_accounts = [aid for aid, a in accounts_map.items() if not a.get("archived")]
-        default_acc = active_accounts[0] if active_accounts else None
+        staged_collections = {
+            "accounts": accounts_map,
+            "entries": entries_map,
+            "cards": cards_map,
+            "invoices": invoices_map,
+            "debts": debts_map,
+            "plans": plans_map,
+            "goals": goals_map,
+            "sinking_funds": sinking_map,
+        }
+
+        def staged_read(kind_name: str, doc_key: str | None):
+            col = staged_collections.get(kind_name)
+            if col is None:
+                return read(kind_name, doc_key)
+            if doc_key is None:
+                return col
+            return col.get(doc_key)
+
+        def staged_write(kind_name: str, doc_key: str, value: Any):
+            write(kind_name, doc_key, value)
+            col = staged_collections.get(kind_name)
+            if col is not None:
+                if value is None:
+                    col.pop(doc_key, None)
+                else:
+                    col[doc_key] = value
+
+        def get_active_accounts():
+            return [aid for aid, a in accounts_map.items() if not a.get("archived")]
 
         results = []
         for action in payload.actions:
+            active_accounts = get_active_accounts()
+            default_acc = active_accounts[0] if active_accounts else None
             p = dict(action.payload or {})
             if action.type == "update_profile":
                 merged = {**existing_profile, **{k: v for k, v in p.items() if v is not None}}
@@ -1641,6 +2101,176 @@ def apply_assistant_actions(payload: ApplyActionsRequest):
                 write("assistant_profile", "main", validated)
                 existing_profile = validated
                 results.append({"id": action.id, "type": action.type, "status": "ok"})
+
+            elif action.type == "create_account":
+                acc_obj = Account.model_validate({
+                    "name": p.get("name") or "Conta Principal",
+                    "opening": int(p.get("opening") or 0),
+                    "type": p.get("type") or "checking",
+                    "currency": p.get("currency") or "BRL",
+                })
+                key = token_hex(10)
+                staged_write("accounts", key, acc_obj.model_dump(mode="json"))
+                results.append({"id": action.id, "type": action.type, "created_id": key, "status": "ok"})
+
+            elif action.type == "reconcile_account":
+                accs_list = [{**a, "id": aid} for aid, a in accounts_map.items()]
+                target_acc = _match_account(accs_list, account_id=p.get("account"), text=str(p.get("account_name") or action.label))
+                if not target_acc:
+                    raise HTTPException(404, "Conta não encontrada para ajustar saldo.")
+                aid = target_acc["id"]
+                cur_bals = _compute_account_balances(accs_list, list(entries_map.values()))
+                cur_bal = cur_bals.get(aid, 0)
+                target_bal = int(p.get("target_balance", cur_bal))
+                diff = target_bal - cur_bal
+                if diff != 0:
+                    entry_id = token_hex(10)
+                    staged_write("entries", entry_id, {
+                        "account": aid,
+                        "description": f"Ajuste de saldo · {target_acc['name']}",
+                        "category": "Ajuste",
+                        "kind": "entrada" if diff > 0 else "variável",
+                        "amount": abs(diff),
+                        "day": str(p.get("day") or today_dt.isoformat()),
+                    })
+                results.append({"id": action.id, "type": action.type, "updated_id": aid, "diff": diff, "status": "ok"})
+
+            elif action.type == "create_transfer":
+                accs_list = [{**a, "id": aid} for aid, a in accounts_map.items() if not a.get("archived")]
+                src = _match_account(accs_list, account_id=p.get("account"), text=str(p.get("source_name") or ""))
+                dst = _match_account([a for a in accs_list if not src or a["id"] != src["id"]], account_id=p.get("destination"), text=str(p.get("destination_name") or ""))
+                if not src or not dst:
+                    raise HTTPException(409, "É necessário ter ao menos duas contas ativas para transferir.")
+                t_obj = Transfer.model_validate({
+                    "account": src["id"],
+                    "destination": dst["id"],
+                    "description": p.get("description") or f"Transferência {src['name']} → {dst['name']}",
+                    "category": "Transferência",
+                    "kind": "transferência",
+                    "amount": int(p.get("amount") or 0),
+                    "day": p.get("day") or today_dt.isoformat(),
+                })
+                key = token_hex(10)
+                staged_write("entries", key, t_obj.model_dump(mode="json", exclude_none=True))
+                results.append({"id": action.id, "type": action.type, "created_id": key, "status": "ok"})
+
+            elif action.type == "create_card":
+                card_obj = Card.model_validate({
+                    "name": p.get("name") or "Cartão Principal",
+                    "limit": int(p.get("limit") or 100000),
+                    "closing": int(p.get("closing") or 25),
+                    "due": int(p.get("due") or 2),
+                    "account": p.get("account") if p.get("account") in active_accounts else default_acc,
+                })
+                key = token_hex(10)
+                staged_write("cards", key, {**card_obj.model_dump(mode="json"), "used": 0})
+                results.append({"id": action.id, "type": action.type, "created_id": key, "status": "ok"})
+
+            elif action.type == "create_card_purchase":
+                cards_list = [{**c, "id": cid} for cid, c in cards_map.items()]
+                target_card = _match_card(cards_list, card_id=p.get("card_id"), text=str(p.get("card_name") or action.label))
+                if not target_card:
+                    raise HTTPException(404, "Nenhum cartão de crédito encontrado para registrar a compra.")
+                cid = target_card["id"]
+                p_day = str(p.get("day") or today_dt.isoformat())
+                if p_day > today_dt.isoformat():
+                    p_day = today_dt.isoformat()
+                purchase_obj = Purchase.model_validate({
+                    "request_id": "00000000-0000-0000-0000-000000000000",
+                    "description": p.get("description") or "Compra no cartão",
+                    "category": p.get("category") or "Outros",
+                    "kind": "fixo" if p.get("kind") == "fixo" else "variável",
+                    "day": p_day,
+                    "amount": int(p.get("amount") or 0),
+                    "installments": max(1, min(48, int(p.get("installments") or 1))),
+                    "scope": p.get("scope") or "pessoal",
+                    "tags": p.get("tags") or [],
+                })
+                key = token_hex(10)
+                record_purchase(staged_read, staged_write, cid, purchase_obj, key)
+                results.append({"id": action.id, "type": action.type, "created_id": key, "status": "ok"})
+
+            elif action.type == "pay_invoice":
+                unpaid = [{**inv, "id": iid} for iid, inv in invoices_map.items() if not inv.get("paid")]
+                inv_target = next((i for i in unpaid if p.get("invoice_id") and i["id"] == p["invoice_id"]), None)
+                if not inv_target and p.get("card_id"):
+                    inv_target = next((i for i in unpaid if i.get("card") == p["card_id"]), None)
+                if not inv_target and unpaid:
+                    inv_target = unpaid[0]
+                if not inv_target:
+                    raise HTTPException(404, "Nenhuma fatura em aberto encontrada.")
+                acc_id = p.get("account") if p.get("account") in active_accounts else default_acc
+                if not acc_id:
+                    raise HTTPException(409, "Cadastre uma conta ativa para debitar o pagamento da fatura.")
+                cid = inv_target["card"]
+                card_rec = dict(cards_map.get(cid) or {"name": "Cartão", "used": 0})
+                pay_day = str(p.get("day") or today_dt.isoformat())
+                inv_amt = int(inv_target["amount"])
+                entry_id = token_hex(10)
+                staged_write("entries", entry_id, {
+                    "description": "Pagamento de fatura · " + card_rec["name"],
+                    "category": "Fatura",
+                    "kind": "variável",
+                    "invoice": inv_target["id"],
+                    "account": acc_id,
+                    "amount": inv_amt,
+                    "day": pay_day,
+                })
+                inv_clean = {k: v for k, v in inv_target.items() if k != "id"}
+                staged_write("invoices", inv_target["id"], {**inv_clean, "paid": pay_day, "account": acc_id})
+                staged_write("cards", cid, {**card_rec, "used": max(0, int(card_rec.get("used", 0)) - inv_amt)})
+                results.append({"id": action.id, "type": action.type, "updated_id": inv_target["id"], "status": "ok"})
+
+            elif action.type == "delete_entry":
+                eid = p.get("entry_id")
+                if not eid or eid not in entries_map:
+                    non_inv = [k for k, v in entries_map.items() if not v.get("invoice")]
+                    eid = non_inv[-1] if non_inv else None
+                if not eid or eid not in entries_map:
+                    raise HTTPException(404, "Lançamento não encontrado para excluir.")
+                if entries_map[eid].get("invoice"):
+                    raise HTTPException(409, "Estorne pagamentos de fatura diretamente na aba Cartões.")
+                staged_write("entries", eid, None)
+                for plan_id, series in list(plans_map.items()):
+                    changed = False
+                    rows_copy = [dict(r) for r in series.get("rows", [])]
+                    for row in rows_copy:
+                        if row.get("settled") == eid:
+                            row.pop("settled", None)
+                            row.pop("settled_day", None)
+                            row.pop("settled_amount", None)
+                            changed = True
+                    if changed:
+                        staged_write("plans", plan_id, {"rows": rows_copy})
+                results.append({"id": action.id, "type": action.type, "deleted_id": eid, "status": "ok"})
+
+            elif action.type == "update_debt":
+                debts_list = [{**d, "id": did} for did, d in debts_map.items()]
+                target = _match_debt(debts_list, debt_id=p.get("debt_id"), text=str(p.get("debt_name") or action.label))
+                if not target:
+                    raise HTTPException(404, "Empréstimo não encontrado para atualizar.")
+                did = target["id"]
+                debt_rec = dict(debts_map[did])
+                if p.get("balance") is not None:
+                    debt_rec["balance"] = max(0, int(p["balance"]))
+                if p.get("min_payment") is not None:
+                    debt_rec["min_payment"] = max(1, int(p["min_payment"]))
+                if p.get("interest_rate_monthly") is not None:
+                    debt_rec["interest_rate_monthly"] = max(0.0, float(p["interest_rate_monthly"]))
+                staged_write("debts", did, debt_rec)
+                results.append({"id": action.id, "type": action.type, "updated_id": did, "status": "ok"})
+
+            elif action.type == "add_sinking_deposit":
+                slist = [{**s, "id": sid} for sid, s in sinking_map.items()]
+                target_sf = _match_sinking(slist, fund_id=p.get("sinking_id"), text=str(p.get("name") or action.label))
+                if not target_sf:
+                    raise HTTPException(404, "Despesa sazonal não encontrada.")
+                sid = target_sf["id"]
+                sf_rec = dict(sinking_map[sid])
+                add_amt = max(0, int(p.get("amount") or 0))
+                sf_rec["saved_amount"] = int(sf_rec.get("saved_amount", 0)) + add_amt
+                staged_write("sinking_funds", sid, sf_rec)
+                results.append({"id": action.id, "type": action.type, "updated_id": sid, "status": "ok"})
 
             elif action.type == "create_debt":
                 if default_acc and p.get("schedule_in_agenda") and not p.get("account"):
@@ -1814,7 +2444,7 @@ def apply_assistant_actions(payload: ApplyActionsRequest):
                     p["day"] = today_dt.isoformat()
                 entry_obj = Entry.model_validate(p)
                 key = token_hex(10)
-                write("entries", key, entry_obj.model_dump(mode="json", exclude_none=True))
+                staged_write("entries", key, entry_obj.model_dump(mode="json", exclude_none=True))
                 results.append({"id": action.id, "type": action.type, "created_id": key, "status": "ok"})
 
             elif action.type == "create_goal":

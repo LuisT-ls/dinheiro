@@ -375,17 +375,26 @@ export interface AssistantProfile {
 export interface ProposedAction {
   id: string;
   type:
-    | 'create_debt'
-    | 'create_plan'
+    | 'create_account'
+    | 'reconcile_account'
+    | 'create_transfer'
+    | 'create_card'
+    | 'create_card_purchase'
+    | 'pay_invoice'
     | 'create_entry'
+    | 'delete_entry'
+    | 'create_debt'
+    | 'pay_debt'
+    | 'update_debt'
+    | 'create_plan'
+    | 'settle_plan'
     | 'create_goal'
+    | 'contribute_goal'
     | 'set_budget'
     | 'create_investment'
     | 'create_sinking_fund'
+    | 'add_sinking_deposit'
     | 'update_profile'
-    | 'pay_debt'
-    | 'settle_plan'
-    | 'contribute_goal'
     | 'save_memory';
   label: string;
   payload: Record<string, unknown>;

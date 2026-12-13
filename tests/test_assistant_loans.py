@@ -323,5 +323,55 @@ class AssistantAndLoansTests(unittest.TestCase):
         plan = self.client.get("/api/finance/ai/plan").json()
         self.assertEqual(plan["snapshot"]["liquid"], 341450)
 
+    def test_chatbot_full_dashboard_control(self):
+        # 1. Create two accounts + credit card via natural language
+        msg1 = (
+            "Crie uma conta Nubank com R$ 3.000.\n"
+            "Crie uma conta Reserva no Inter com R$ 1.000.\n"
+            "Tenho um cartão Nubank com limite de R$ 5.000 fecha dia 25 vence dia 2."
+        )
+        r1 = self.client.post("/api/finance/ai/assistant", json={"message": msg1})
+        self.assertEqual(r1.status_code, 200, r1.text)
+        a1 = r1.json()["actions"]
+        self.assertEqual([a["type"] for a in a1], ["create_account", "create_account", "create_card"])
+        ap1 = self.client.post("/api/finance/ai/apply-actions", json={"actions": a1, "message_id": r1.json()["message_id"]})
+        self.assertEqual(ap1.status_code, 200, ap1.text)
+
+        # 2. Transfer between accounts + credit card installment purchase + reconcile balance
+        msg2 = (
+            "Transferi R$ 500 do Nubank para a Reserva.\n"
+            "Comprei um fone de R$ 600 em 3x no cartão Nubank hoje.\n"
+            "Meu saldo no Nubank agora é R$ 2.800."
+        )
+        r2 = self.client.post("/api/finance/ai/assistant", json={"message": msg2})
+        self.assertEqual(r2.status_code, 200, r2.text)
+        a2 = r2.json()["actions"]
+        self.assertEqual([a["type"] for a in a2], ["create_transfer", "create_card_purchase", "reconcile_account"])
+        ap2 = self.client.post("/api/finance/ai/apply-actions", json={"actions": a2, "message_id": r2.json()["message_id"]})
+        self.assertEqual(ap2.status_code, 200, ap2.text)
+
+        data = self.client.get("/api/finance").json()
+        self.assertEqual(len(data["accounts"]), 2)
+        self.assertEqual(len(data["cards"]), 1)
+        self.assertEqual(data["cards"][0]["used"], 60000)
+        self.assertEqual(len(data["invoices"]), 3)
+
+        # 3. Pay open invoice + delete last non-invoice entry
+        r3 = self.client.post(
+            "/api/finance/ai/assistant",
+            json={"message": "Paguei a fatura do cartão Nubank.\nApague o último lançamento."},
+        )
+        self.assertEqual(r3.status_code, 200, r3.text)
+        a3 = r3.json()["actions"]
+        self.assertEqual([a["type"] for a in a3], ["pay_invoice", "delete_entry"])
+        ap3 = self.client.post("/api/finance/ai/apply-actions", json={"actions": a3, "message_id": r3.json()["message_id"]})
+        self.assertEqual(ap3.status_code, 200, ap3.text)
+
+        data_after = self.client.get("/api/finance").json()
+        paid_invoices = [i for i in data_after["invoices"] if i.get("paid")]
+        self.assertEqual(len(paid_invoices), 1)
+        self.assertEqual(data_after["cards"][0]["used"], 40000)
+
+
 
 

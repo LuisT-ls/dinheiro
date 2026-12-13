@@ -1166,8 +1166,8 @@
 <svelte:head><title>Gestor financeiro | Dinheiro</title></svelte:head>
 
 <div class="finance-app">
-  <div class="head page-heading">
-    <div>
+  <div class="head page-heading" class:is-assistant={section === '✨ Assistente IA'}>
+    <div class="heading-title">
       <p class="over">Controle total do seu dinheiro</p>
       <h1>Financeiro</h1>
     </div>
@@ -1181,20 +1181,29 @@
         </div>
         <button
           type="button"
+          class="hide-btn"
           aria-pressed={$hideValues}
+          aria-label={$hideValues ? 'Mostrar valores' : 'Ocultar valores'}
           title={$hideValues ? 'Mostrar valores' : 'Modo privacidade (ocultar valores)'}
-          on:click={() => hideValues.update((v) => !v)}
+          on:click={() => { haptic('light'); hideValues.update((v) => !v); }}
         >
-          {$hideValues ? '👁 Mostrar' : '🙈 Ocultar'}
+          <span>{$hideValues ? '👁' : '🙈'}</span><span class="desktop-only">{$hideValues ? ' Mostrar' : ' Ocultar'}</span>
         </button>
-        <button type="button" title="Baixar backup completo em JSON" on:click={downloadBackup}>⬇ Backup</button>
-        <button type="button" title="Atualizar dados" disabled={busy} on:click={load}>↻</button>
-        <button type="button" class="primary" on:click={() => openForm(active.length || cards.length ? 'entry' : 'account')}>
+        <button type="button" class="desktop-only" title="Baixar backup completo em JSON" on:click={downloadBackup}>⬇ Backup</button>
+        <button type="button" class="refresh-btn" aria-label="Atualizar dados" title="Atualizar dados" disabled={busy} on:click={() => { haptic('light'); void load(); }}>↻</button>
+        <button type="button" class="primary desktop-only" on:click={() => openForm(active.length || cards.length ? 'entry' : 'account')}>
           ＋ {active.length || cards.length ? 'Novo lançamento' : 'Cadastrar conta'}
         </button>
       </div>
     {/if}
   </div>
+
+  {#if ready && section !== 'Visão geral' && section !== '✨ Assistente IA'}
+    <div class="mobile-section-pill">
+      <button type="button" class="back-chip" on:click={() => { haptic('light'); void navigate('Visão geral'); }}>← Início</button>
+      <strong>{section}</strong>
+    </div>
+  {/if}
 
   <nav class="section-nav" aria-label="Seções do financeiro">
     {#each sections as item}
@@ -1422,21 +1431,61 @@
               {#if runwayInfo.months !== null} · Runway: <b>{runwayInfo.months.toFixed(1)}m</b>{/if}
             </small>
           </article>
-          <article>
+          <article class="kpi-in">
             <p><i class="income-icon">↙</i> Entradas</p>
             <strong data-flow="income">{money(totals.entrada, $hideValues)}</strong>
             <small>Recebimentos de {period.split('-').reverse().join('/')}</small>
           </article>
-          <article>
+          <article class="kpi-out">
             <p><i class="expense-icon">↗</i> Gastos</p>
             <strong data-flow="expense">{money(expenses, $hideValues)}</strong>
             <small>{expenseBasis === 'installments' ? 'Por competência da parcela' : 'Pela data total da compra'}</small>
           </article>
-          <article>
-            <p><i class="purple">≈</i> Resultado mensal</p>
+          <article class="kpi-net">
+            <div class="kpi-net-head">
+              <p><i class="purple">≈</i> Resultado mensal</p>
+              <small>{savingsRate !== null ? `Poupança: ${savingsRate}% da renda` : 'Entradas menos gastos'}</small>
+            </div>
             <strong data-flow={netResult < 0 ? 'expense' : netResult > 0 ? 'income' : 'neutral'}>{money(netResult, $hideValues)}</strong>
-            <small>{savingsRate !== null ? `Taxa de poupança: ${savingsRate}% da renda` : 'Entradas menos gastos'}</small>
           </article>
+        </div>
+
+        <!-- Mobile-only Nubank-style Circular Quick Action Rail -->
+        <div class="mobile-action-rail" role="navigation" aria-label="Ações rápidas">
+          <button type="button" class="rail-btn" on:click={() => { haptic('light'); quickEntry('variável'); }}>
+            <span class="rail-circle is-expense">↗</span>
+            <small>Gasto</small>
+          </button>
+          <button type="button" class="rail-btn" on:click={() => { haptic('light'); quickEntry('entrada'); }}>
+            <span class="rail-circle is-income">↙</span>
+            <small>Entrada</small>
+          </button>
+          <button type="button" class="rail-btn" on:click={() => { haptic('light'); void navigate('✨ Assistente IA'); }}>
+            <span class="rail-circle is-ai">✨</span>
+            <small>Bot IA</small>
+          </button>
+          {#if smartVoiceSupported}
+            <button type="button" class="rail-btn" on:click={() => { haptic('light'); toggleSmartVoice(); }}>
+              <span class="rail-circle" class:is-live={smartListening}>{smartListening ? '⏹' : '🎤'}</span>
+              <small>{smartListening ? 'Parar' : 'Voz'}</small>
+            </button>
+          {/if}
+          <button type="button" class="rail-btn" on:click={() => { haptic('light'); openBuySimulator(); }}>
+            <span class="rail-circle">🛍</span>
+            <small>Comprar?</small>
+          </button>
+          <button type="button" class="rail-btn" on:click={() => { haptic('light'); openSalaryRitual(); }}>
+            <span class="rail-circle">💰</span>
+            <small>Salário</small>
+          </button>
+          <button type="button" class="rail-btn" on:click={() => { haptic('light'); wealthTab = 'Dívidas'; void navigate('Patrimônio'); }}>
+            <span class="rail-circle">🏦</span>
+            <small>Dívidas</small>
+          </button>
+          <button type="button" class="rail-btn" on:click={() => { haptic('light'); void navigate('Cartões'); }}>
+            <span class="rail-circle">💳</span>
+            <small>Cartões</small>
+          </button>
         </div>
 
         <section class="panel free-cash" aria-labelledby="free-cash-title">
@@ -2480,6 +2529,16 @@
       <span>🔒</span><b>Modo Cofre & Ajustes</b>
     </a>
   </div>
+  <div class="more-workspace">
+    <small class="more-sublabel">Outras áreas & utilitários</small>
+    <div class="more-links">
+      <a href="/" on:click={() => moreDialog.close()}>🧾 Novo orçamento</a>
+      <a href="/historico" on:click={() => moreDialog.close()}>🗂 Histórico</a>
+      <a href="/dashboard" on:click={() => moreDialog.close()}>📈 Painel</a>
+      <a href="/catalogo" on:click={() => moreDialog.close()}>📦 Catálogo</a>
+      <button type="button" on:click={() => { moreDialog.close(); void downloadBackup(); }}>⬇ Backup JSON</button>
+    </div>
+  </div>
 </dialog>
 
 <style>
@@ -2719,17 +2778,207 @@
     .analysis-grid { grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); }
     .bottom-grid { grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); }
   }
+  .mobile-section-pill { display: none; }
+  .mobile-action-rail { display: none; }
+  .kpi-net-head { display: grid; gap: .2rem; }
+  .more-workspace { margin-top: .85rem; padding-top: .75rem; border-top: 1px solid var(--line, #dce1ec); }
+  .more-sublabel { font-size: .7rem; font-weight: 750; text-transform: uppercase; letter-spacing: .08em; margin-bottom: .45rem; }
+  .more-links { display: flex; flex-wrap: wrap; gap: .4rem; }
+  .more-links a, .more-links button {
+    display: inline-flex;
+    align-items: center;
+    gap: .3rem;
+    padding: .42rem .68rem;
+    border-radius: 999px;
+    border: 1px solid var(--line, #dce1ec);
+    background: var(--soft, #f6f7fb);
+    color: inherit;
+    text-decoration: none;
+    font-size: .76rem;
+    font-weight: 650;
+  }
+
   @media (max-width: 640px) {
-    .quick-actions { grid-template-columns: 1fr 1fr; }
+    .heading-title, .desktop-only, .section-nav, .basis-bar, .quick-actions { display: none !important; }
+    .page-heading { padding-bottom: .55rem; }
+    .page-heading.is-assistant { display: none; }
+    .page-heading .actions {
+      width: 100%;
+      flex-wrap: nowrap;
+      gap: .4rem;
+      justify-content: space-between;
+    }
+    .month-nav {
+      flex: 1;
+      min-width: 0;
+      display: grid;
+      grid-template-columns: 36px 1fr 36px;
+      gap: 0;
+      padding: .15rem;
+      border-radius: 999px;
+      background: var(--card, #fff);
+      border: 1px solid var(--line, #dce1ec);
+    }
+    .month-nav button {
+      border: 0;
+      background: transparent;
+      padding: .3rem 0;
+      font-size: 1.05rem;
+      border-radius: 999px;
+    }
+    .month-nav input[type="month"] {
+      border: 0;
+      background: transparent;
+      padding: .32rem .2rem;
+      text-align: center;
+      font-size: .82rem;
+      font-weight: 700;
+      min-width: 0;
+    }
+    .hide-btn, .refresh-btn {
+      width: 38px;
+      height: 38px;
+      padding: 0;
+      display: grid;
+      place-items: center;
+      border-radius: 999px;
+      flex-shrink: 0;
+    }
+
+    .mobile-section-pill {
+      display: flex;
+      align-items: center;
+      gap: .65rem;
+      margin-bottom: .65rem;
+    }
+    .mobile-section-pill strong {
+      font-size: 1rem;
+      font-weight: 800;
+      letter-spacing: -.025em;
+    }
+    .back-chip {
+      padding: .32rem .72rem;
+      border-radius: 999px;
+      font-size: .78rem;
+      font-weight: 700;
+      background: var(--soft, #f6f7fb);
+    }
+
+    .smart-bar {
+      padding: .6rem .7rem;
+      border-radius: 16px;
+      margin-bottom: .75rem;
+    }
+    .smart-form { gap: .4rem; }
+    .smart-form > input[type="text"] {
+      font-size: .84rem;
+      padding: .55rem .75rem;
+      border-radius: 12px;
+    }
+    .smart-form > button.primary, .ocr-btn {
+      padding: .48rem .65rem;
+      font-size: .76rem;
+      border-radius: 10px;
+    }
+
+    .metrics {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: .6rem;
+      margin-top: .35rem;
+    }
+    .metrics article {
+      border-radius: 20px;
+      padding: .9rem .95rem;
+      min-height: 98px;
+      gap: .35rem;
+    }
+    .metrics .balance {
+      grid-column: 1 / -1;
+      min-height: 132px;
+      padding: 1.15rem 1.15rem;
+      border-radius: 24px;
+      background: linear-gradient(135deg, #1d1b4b 0%, #3730a3 58%, #0f766e 130%);
+      box-shadow: 0 14px 30px -14px rgba(55, 48, 163, 0.55);
+    }
+    .metrics .balance strong {
+      font-size: 1.95rem;
+      line-height: 1.1;
+    }
+    .metrics .kpi-in strong, .metrics .kpi-out strong {
+      font-size: 1.18rem;
+    }
+    .metrics .kpi-in small, .metrics .kpi-out small {
+      font-size: .7rem;
+      line-height: 1.25;
+    }
+    .metrics .kpi-net {
+      grid-column: 1 / -1;
+      min-height: auto;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: .75rem;
+      padding: .78rem 1rem;
+      border-radius: 16px;
+    }
+    .metrics .kpi-net strong {
+      font-size: 1.12rem;
+      flex-shrink: 0;
+    }
+
+    .mobile-action-rail {
+      display: flex;
+      gap: .65rem;
+      overflow-x: auto;
+      padding: .85rem .15rem .35rem;
+      margin-inline: -.15rem;
+      scrollbar-width: none;
+    }
+    .mobile-action-rail::-webkit-scrollbar { display: none; }
+    .rail-btn {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: .35rem;
+      border: 0;
+      background: transparent;
+      padding: 0;
+      min-width: 60px;
+      flex-shrink: 0;
+    }
+    .rail-btn small {
+      font-size: .7rem;
+      font-weight: 700;
+      color: var(--muted, #5e6b80);
+    }
+    .rail-circle {
+      width: 52px;
+      height: 52px;
+      border-radius: 999px;
+      display: grid;
+      place-items: center;
+      font-size: 1.2rem;
+      background: var(--card, #fff);
+      border: 1px solid var(--line, #dce1ec);
+      box-shadow: 0 4px 12px -6px rgba(15, 23, 42, 0.14);
+      transition: transform 140ms ease;
+    }
+    .rail-btn:active .rail-circle { transform: scale(0.92); }
+    .rail-circle.is-expense { background: var(--finance-expense-soft); color: var(--finance-expense); border-color: transparent; }
+    .rail-circle.is-income { background: var(--finance-income-soft); color: var(--finance-income); border-color: transparent; }
+    .rail-circle.is-ai { background: linear-gradient(135deg, #4f46e5, #0ea5e9); color: #fff; border: 0; }
+    .rail-circle.is-live { background: #ef4444; color: #fff; border-color: #ef4444; }
+
+    .panel {
+      border-radius: 20px;
+      padding: .95rem;
+      margin-top: .75rem;
+    }
     .donut-layout { grid-template-columns: 1fr; justify-items: center; }
     .cat-list { width: 100%; }
     .two-col, .two-col-wide, .three-col { grid-template-columns: 1fr; }
-    .page-heading .actions { width: 100%; }
-    .section-nav { margin-inline: -1rem; padding-inline: .5rem; }
-    .section-nav button { padding: .85rem .65rem; }
-    .metrics { gap: .6rem; }
     .mobile-tabbar { display: grid; }
-    .finance-app { padding-bottom: calc(5.2rem + env(safe-area-inset-bottom, 0px)); }
+    .finance-app { padding-bottom: calc(5.4rem + env(safe-area-inset-bottom, 0px)); }
   }
 
   /* Skeleton Shimmer Loader */

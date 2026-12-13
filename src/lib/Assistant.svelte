@@ -1,8 +1,9 @@
 <script lang="ts">
   import { browser } from '$app/environment';
-  import { onDestroy, onMount } from 'svelte';
+  import { onDestroy, onMount, tick } from 'svelte';
   import { simulateLoanAmortization } from './analytics';
   import { isVoiceSupported, startVoiceRecognition, type VoiceSession } from './voiceInput';
+  import { haptic } from './haptics';
   import { toast } from './toast';
   import {
     applyAssistantActions,
@@ -35,7 +36,10 @@
 
   let plan: MasterPlan | null = null;
   let loadingPlan = true;
-  let error = '', notice = '';
+  let error = '';
+
+  // Mobile view switcher (Chat-first experience!)
+  let mobileView: 'chat' | 'plan' = 'chat';
 
   // Profile & AI status setup tip
   let showProfile = false;
@@ -57,6 +61,7 @@
   let autoApply = browser ? localStorage.getItem(AUTO_APPLY_KEY) === '1' : false;
   let input = '', sending = false, applyingId = '', loadingChat = true;
   let messages: ChatMessage[] = [];
+  let feedEl: HTMLDivElement;
 
   // Voice input (PT-BR Web Speech API)
   let voiceSupported = false;
@@ -89,6 +94,7 @@
       return;
     }
     error = '';
+    haptic('light');
     listening = true;
     const prefix = input.trim() ? input.trim() + ' ' : '';
     voiceSession = startVoiceRecognition({
@@ -107,50 +113,46 @@
 
   function toggleAutoApply() {
     autoApply = !autoApply;
+    haptic('light');
     if (browser) localStorage.setItem(AUTO_APPLY_KEY, autoApply ? '1' : '0');
     toast.info(
       autoApply
-        ? 'Modo automático ativado: a IA aplicará ações direto no seu saldo.'
-        : 'Modo de confirmação ativado: a IA pedirá 1 clique antes de salvar.',
+        ? 'Modo automático ativado: tudo que você informar no chat atualiza o painel na hora.'
+        : 'Modo de confirmação ativado: a IA pedirá 1 clique antes de alterar seu financeiro.',
     );
   }
 
-  const templates = [
-    {
-      label: '💵 Recebi pagamento hoje',
-      text: 'Recebi pagamento de R$ 2.500 hoje.',
-      prefillOnly: true,
-    },
-    {
-      label: '📋 Contar minha vida financeira',
-      text: 'Ganho R$ 6.000 dia 5.\nTenho um empréstimo no Nubank de R$ 10.000 pagando R$ 620 a 3,2% em 24x já paguei 6 dia 12.\nPago aluguel de R$ 1.500 dia 10 e quero quitar meus empréstimos rápido e guardar dinheiro.',
-      prefillOnly: true,
-    },
-    {
-      label: '✅ Dar baixa / Amortizar',
-      text: 'Já paguei o aluguel e amortizei R$ 500 no empréstimo do Nubank.',
-      prefillOnly: true,
-    },
-    {
-      label: '🧠 Salvar lembrete na IA',
-      text: 'Lembre que em julho recebo férias e quero usar para quitar o empréstimo mais caro.',
-      prefillOnly: true,
-    },
+  const quickPrompts = [
+    { label: '💵 Recebi hoje', text: 'Recebi pagamento de R$ 2.500 hoje.', prefillOnly: true },
+    { label: '💳 Compra parcelada', text: 'Comprei algo de R$ 600 em 3x no cartão hoje.', prefillOnly: true },
+    { label: '🏦 Ajustar saldo', text: 'Meu saldo na conta principal agora é R$ 1.850.', prefillOnly: true },
+    { label: '✅ Baixa / Amortizar', text: 'Já paguei o aluguel e amortizei R$ 500 no empréstimo.', prefillOnly: true },
+    { label: '🎯 Estratégia dívidas', text: 'Analise minha situação atual e monte o melhor plano passo a passo para quitar meus empréstimos e guardar dinheiro.', prefillOnly: false },
+    { label: '📋 Contar minha vida', text: 'Ganho R$ 6.000 dia 5.\nTenho um empréstimo no Nubank de R$ 10.000 pagando R$ 620 a 3,2% em 24x já paguei 6 dia 12.\nPago aluguel de R$ 1.500 dia 10 e quero quitar tudo rápido.', prefillOnly: true },
   ];
 
   const actionTypeLabels: Record<ProposedAction['type'], string> = {
+    create_account: 'Nova Conta',
+    reconcile_account: 'Ajustar Saldo',
+    create_transfer: 'Transferência',
+    create_card: 'Novo Cartão',
+    create_card_purchase: 'Compra Crédito',
+    pay_invoice: 'Pagar Fatura',
+    create_entry: 'Lançamento',
+    delete_entry: 'Excluir',
     create_debt: 'Empréstimo',
     pay_debt: 'Pagar/Amortizar',
-    settle_plan: 'Baixa Agenda',
-    contribute_goal: 'Aporte Meta',
-    save_memory: 'Memória IA',
+    update_debt: 'Atualizar Dívida',
     create_plan: 'Agenda',
-    create_entry: 'Lançamento',
+    settle_plan: 'Baixa Agenda',
     create_goal: 'Meta',
+    contribute_goal: 'Aporte Meta',
     set_budget: 'Limite',
     create_investment: 'Investimento',
     create_sinking_fund: 'Sazonal',
+    add_sinking_deposit: 'Reservar Sazonal',
     update_profile: 'Perfil',
+    save_memory: 'Memória IA',
   };
 
   const memoryCategoryLabels: Record<AssistantNote['category'], string> = {
@@ -159,6 +161,47 @@
     preferencia: 'Preferência',
     lembrete: 'Lembrete',
   };
+
+  function escapeHtml(raw: string): string {
+    return raw
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;');
+  }
+
+  function formatBubble(text: string): string {
+    const safe = escapeHtml(text);
+    const lines = safe.split('\n');
+    const out: string[] = [];
+    let inList = false;
+    for (const line of lines) {
+      const formatted = line
+        .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
+        .replace(/\*(.+?)\*/g, '<em>$1</em>');
+      if (/^\s*[-•]\s+/.test(line)) {
+        if (!inList) {
+          out.push('<ul>');
+          inList = true;
+        }
+        out.push(`<li>${formatted.replace(/^\s*[-•]\s+/, '')}</li>`);
+      } else {
+        if (inList) {
+          out.push('</ul>');
+          inList = false;
+        }
+        if (formatted.trim()) out.push(`<p>${formatted}</p>`);
+      }
+    }
+    if (inList) out.push('</ul>');
+    return out.join('');
+  }
+
+  async function scrollToBottom() {
+    await tick();
+    if (feedEl) {
+      feedEl.scrollTop = feedEl.scrollHeight;
+    }
+  }
 
   async function refreshPlan() {
     loadingPlan = true;
@@ -189,6 +232,7 @@
         applied: Boolean(m.applied),
         actions: (m.actions || []).map((a) => ({ ...a, selected: true })),
       }));
+      await scrollToBottom();
     } catch {
       messages = [];
     } finally {
@@ -220,6 +264,7 @@
         notes: profNotes.trim() || undefined,
       });
       showProfile = false;
+      haptic('success');
       toast.success('Perfil financeiro atualizado e plano recalculado!');
       await refreshPlan();
     } catch (e) {
@@ -237,6 +282,7 @@
     try {
       await createAssistantNote(txt, newMemoryCat);
       newMemoryText = '';
+      haptic('success');
       toast.success('Memória salva na IA!');
       await refreshPlan();
     } catch (e) {
@@ -261,10 +307,12 @@
     if (!text || sending) return;
     sending = true;
     error = '';
-    const historySnapshot = messages.slice(-8).map((m) => ({ role: m.role, text: m.text }));
+    haptic('light');
+    const historySnapshot = messages.slice(-10).map((m) => ({ role: m.role, text: m.text }));
     const tempUserId = crypto.randomUUID();
     messages = [...messages, { id: tempUserId, role: 'user', text }];
     if (!customText) input = '';
+    await scrollToBottom();
 
     try {
       const res = await sendAssistantMessage(text, historySnapshot);
@@ -277,6 +325,7 @@
         applied: false,
       };
       messages = [...messages, newMsg];
+      await scrollToBottom();
       if (autoApply && newMsg.actions && newMsg.actions.length > 0) {
         await applyMessageActions(newMsg, true);
       }
@@ -297,10 +346,11 @@
       messages = messages.map((m) => (m.id === msg.id ? { ...m, applied: true } : m));
       await load();
       await refreshPlan();
+      haptic('success');
       toast.success(
         automatic
-          ? `Modo automático: ${res.applied} ação(ões) lançada(s) no financeiro!`
-          : `${res.applied} ação(ões) aplicada(s) no seu financeiro!`,
+          ? `⚡ Dashboard atualizado automaticamente (${res.applied} ação)!`
+          : `✓ ${res.applied} ação(ões) aplicada(s) no seu dashboard!`,
       );
     } catch (e) {
       error = e instanceof Error ? e.message : 'Não foi possível aplicar as ações.';
@@ -314,6 +364,7 @@
     try {
       await clearAssistantMessages();
       messages = [];
+      toast.info('Conversa limpa.');
     } catch (e) {
       error = e instanceof Error ? e.message : 'Falha ao limpar histórico.';
     }
@@ -323,50 +374,83 @@
 </script>
 
 <section class="assistant-shell">
-  <header class="hero">
-    <div>
-      <div class="hero-top-line">
-        <p class="over">✨ SUA ASSISTENTE FINANCEIRA PESSOAL</p>
-        {#if plan?.ai_status}
-          <button
-            type="button"
-            class="ai-status-pill"
-            class:is-gemini={plan.ai_status.mode === 'gemini'}
-            on:click={() => (showAiHint = !showAiHint)}
-            title="Clique para ver detalhes do motor de IA"
-          >
-            <span class="dot"></span>
-            {plan.ai_status.mode === 'gemini'
-              ? `Gemini conectado · ${plan.ai_status.model}`
-              : `Modo local (PT-BR) · configurar Gemini`}
-          </button>
-        {/if}
+  <!-- Compact Specialist Top Bar -->
+  <header class="bot-topbar">
+    <div class="bot-id">
+      <img src="/icons/logo-96.png" alt="" width="38" height="38" class="bot-avatar" />
+      <div class="bot-title">
+        <div class="bot-name-row">
+          <h2>Especialista Financeiro IA</h2>
+          {#if plan?.ai_status}
+            <button
+              type="button"
+              class="status-pill"
+              class:is-gemini={plan.ai_status.mode === 'gemini'}
+              on:click={() => (showAiHint = !showAiHint)}
+              title="Detalhes do motor de IA"
+            >
+              <span class="dot"></span>
+              {plan.ai_status.mode === 'gemini' ? plan.ai_status.model : 'Modo local'}
+            </button>
+          {/if}
+        </div>
+        <small>Controla contas, cartões, empréstimos, agenda, metas e saldos em tempo real.</small>
       </div>
-      <h2>Central Inteligente · Empréstimos, Salário e Plano de Vida</h2>
-      <p class="sub">Conversa sincronizada na nuvem com memória permanente. Conte sua rotina, dê baixa em contas, amortize empréstimos ou peça estratégias — tudo confirmado em 1 clique.</p>
     </div>
-    <div class="hero-actions">
-      <button type="button" on:click={() => (showProfile = !showProfile)}>⚙ {showProfile ? 'Fechar perfil' : 'Meu perfil'}</button>
-      <button type="button" class="primary" on:click={() => goTo('Patrimônio', 'Dívidas')}>＋ Cadastrar empréstimo</button>
+
+    <div class="bot-controls">
+      <button
+        type="button"
+        class="ctrl-btn auto-pill"
+        class:is-on={autoApply}
+        aria-pressed={autoApply}
+        title="Quando ligado, qualquer dado informado no chat já atualiza o dashboard automaticamente"
+        on:click={toggleAutoApply}
+      >
+        ⚡ Auto {autoApply ? 'ON' : 'OFF'}
+      </button>
+      <button type="button" class="ctrl-btn" on:click={() => (showProfile = !showProfile)}>
+        ⚙ Perfil
+      </button>
+      {#if messages.length}
+        <button type="button" class="ctrl-btn" on:click={clearChat} title="Limpar histórico do chat">🗑</button>
+      {/if}
     </div>
   </header>
+
+  <!-- Live Synced KPI Strip (updates immediately after every AI action!) -->
+  {#if plan}
+    <div class="live-strip">
+      <button type="button" class="live-pill" on:click={() => goTo('Contas')}>
+        <small>Saldo livre</small>
+        <b data-flow={plan.snapshot.liquid < 0 ? 'expense' : 'income'}>{money(plan.snapshot.liquid, $hideValues)}</b>
+      </button>
+      <button type="button" class="live-pill" on:click={() => goTo('Patrimônio', 'Dívidas')}>
+        <small>Empréstimos</small>
+        <b data-flow={plan.snapshot.total_debt > 0 ? 'expense' : 'income'}>{money(plan.snapshot.total_debt, $hideValues)}</b>
+      </button>
+      <button type="button" class="live-pill" on:click={() => (mobileView = 'plan')}>
+        <small>Saúde</small>
+        <b>{plan.health.score}/100 · {plan.health.grade}</b>
+      </button>
+    </div>
+  {/if}
 
   {#if showAiHint && plan?.ai_status}
     <div class="ai-hint-box">
       <div>
         {#if plan.ai_status.mode === 'gemini'}
           <strong>Google Gemini ativo ({plan.ai_status.model})</strong>
-          <small>Você pode trocar o modelo a qualquer momento definindo a variável de ambiente <code>GEMINI_MODEL</code> (ex.: <code>gemini-2.5-flash</code> ou <code>gemini-2.5-pro</code>).</small>
+          <small>Troque o modelo via variável <code>GEMINI_MODEL</code> na Vercel ou `.env`.</small>
         {:else}
-          <strong>Rodando no motor financeiro local (fallback PT-BR)</strong>
-          <small>Todos os cálculos, plano de quitação, baixas, amortizações e memórias funcionam normalmente. Para habilitar conversas abertas com o Gemini e OCR de comprovantes, adicione <code>GEMINI_API_KEY</code> no <code>.env</code> (ou na Vercel) e opcionalmente <code>GEMINI_MODEL={plan.ai_status.model}</code>.</small>
+          <strong>Motor financeiro local (PT-BR) ativo</strong>
+          <small>Todas as 21 ações do dashboard já funcionam offline/localmente. Para conversas abertas com o Gemini e OCR de comprovantes, configure <code>GEMINI_API_KEY</code> nas variáveis de ambiente.</small>
         {/if}
       </div>
-      <button type="button" class="mini" on:click={() => (showAiHint = false)}>Fechar</button>
+      <button type="button" class="ctrl-btn" on:click={() => (showAiHint = false)}>Fechar</button>
     </div>
   {/if}
 
-  {#if notice}<p role="status" class="notice">{notice}</p>{/if}
   {#if error}<p role="alert" class="error-box">{error}</p>{/if}
 
   {#if showProfile}
@@ -377,7 +461,7 @@
           <input type="text" inputmode="numeric" placeholder="R$ 0,00" use:currencyInput={{ value: profIncome, change: (v) => (profIncome = v), min: 0, max: 999999999.99 }} />
         </label>
         <label>
-          Foco principal agora
+          Foco principal
           <select bind:value={profFocus}>
             <option value="quitar_dividas">Quitar empréstimos rápido</option>
             <option value="reserva">Montar reserva de emergência</option>
@@ -403,77 +487,65 @@
       </div>
       <div class="profile-foot">
         <label style="flex:1">
-          Contexto da sua vida financeira (a IA sempre lembra disso)
-          <input maxlength="1200" bind:value={profNotes} placeholder="Ex.: Tenho 2 empréstimos, quero quitar até o fim do ano e começar a investir no Tesouro…" />
+          Contexto pessoal (a IA sempre considera isso)
+          <input maxlength="1200" bind:value={profNotes} placeholder="Ex.: Tenho 2 empréstimos, quero quitar até o fim do ano…" />
         </label>
         <button type="submit" class="primary" disabled={savingProfile}>{savingProfile ? 'Salvando…' : 'Salvar perfil'}</button>
       </div>
     </form>
   {/if}
 
+  <!-- Mobile Segmented Switch: Conversa vs Plano & Memória -->
+  <div class="mobile-switch" role="tablist" aria-label="Visualização do Assistente">
+    <button type="button" role="tab" aria-selected={mobileView === 'chat'} on:click={() => (mobileView = 'chat')}>
+      💬 Conversa
+    </button>
+    <button type="button" role="tab" aria-selected={mobileView === 'plan'} on:click={() => (mobileView = 'plan')}>
+      📊 Plano & Memória
+    </button>
+  </div>
+
   <div class="cockpit-grid">
-    <!-- LEFT COLUMN: CONVERSATIONAL AI + MEMORY -->
-    <div class="left-col">
-      <div class="panel chat-panel">
-        <div class="panel-head">
-          <div>
-            <h3>💬 Converse e deixe a IA agir por você</h3>
-            <small>Informe recebimentos, gastos, empréstimos ou baixas — {autoApply ? 'aplicando automaticamente no seu saldo.' : 'com confirmação em 1 clique.'}</small>
+    <!-- CHATBOT COLUMN -->
+    <div class="chat-stage" class:mobile-hidden={mobileView !== 'chat'}>
+      <div class="chat-feed" bind:this={feedEl} aria-live="polite">
+        {#if loadingChat}
+          <div class="chat-welcome"><small>Sincronizando conversa…</small></div>
+        {:else if messages.length === 0}
+          <div class="chat-welcome">
+            <img src="/icons/icon-192.png" alt="" width="48" height="48" class="welcome-logo" />
+            <h3>Olá! Sou seu especialista financeiro.</h3>
+            <p>Pode falar comigo como falaria com um consultor pessoal — qualquer conta, cartão, compra parcelada, salário, empréstimo ou ajuste de saldo que você me contar, eu já atualizo lá no seu painel.</p>
+            <div class="capabilities">
+              <span>🏦 Contas & Saldos</span>
+              <span>💳 Cartões & Faturas</span>
+              <span>💸 Empréstimos</span>
+              <span>📅 Agenda & Metas</span>
+              <span>📈 Investimentos</span>
+            </div>
           </div>
-          <div class="chat-head-actions">
-            <button
-              type="button"
-              class="mini auto-pill"
-              class:is-on={autoApply}
-              aria-pressed={autoApply}
-              title="Quando ativado, a IA aplica ações automaticamente no seu saldo sem pedir clique de confirmação"
-              on:click={toggleAutoApply}
-            >
-              ⚡ Auto: {autoApply ? 'ON' : 'OFF'}
-            </button>
-            {#if messages.length}
-              <button type="button" class="mini" on:click={clearChat}>Limpar</button>
-            {/if}
-          </div>
-        </div>
-
-        <div class="chip-row">
-          {#each templates as tpl}
-            <button
-              type="button"
-              class="chip"
-              disabled={sending}
-              on:click={() => {
-                if (tpl.prefillOnly) input = tpl.text;
-                else void send(tpl.text);
-              }}
-            >
-              {tpl.label}
-            </button>
-          {/each}
-        </div>
-
-        <div class="chat-feed" aria-live="polite">
-          {#if loadingChat}
-            <div class="chat-empty"><small>Carregando histórico sincronizado…</small></div>
-          {:else}
-            {#each messages as msg (msg.id)}
-              <div class="msg" class:user={msg.role === 'user'}>
-                <div class="msg-text">{msg.text}</div>
-                {#if msg.source}<small class="msg-meta">via {msg.source === 'gemini' ? 'Gemini IA' : 'motor financeiro local'}</small>{/if}
+        {:else}
+          {#each messages as msg (msg.id)}
+            <div class="bubble-row" class:is-user={msg.role === 'user'}>
+              <div class="bubble" class:user={msg.role === 'user'}>
+                {#if msg.role === 'user'}
+                  <div class="msg-plain">{msg.text}</div>
+                {:else}
+                  <div class="msg-rich">{@html formatBubble(msg.text)}</div>
+                {/if}
 
                 {#if msg.actions && msg.actions.length > 0}
                   <div class="actions-card">
                     <div class="actions-card-head">
-                      <b>Ações sugeridas pela IA ({msg.actions.length})</b>
+                      <b>Atualizações no painel ({msg.actions.length})</b>
                       {#if msg.applied}
-                        <span class="badge-ok">✓ Aplicado no financeiro</span>
+                        <span class="badge-ok">✓ Sincronizado</span>
                       {/if}
                     </div>
                     {#each msg.actions as act (act.id)}
                       <label class="act-row">
                         <input type="checkbox" bind:checked={act.selected} disabled={msg.applied || Boolean(applyingId)} />
-                        <span class="act-type">{actionTypeLabels[act.type]}</span>
+                        <span class="act-type">{actionTypeLabels[act.type] || act.type}</span>
                         <span class="act-label">{act.label}</span>
                       </label>
                     {/each}
@@ -484,222 +556,166 @@
                         disabled={Boolean(applyingId) || !msg.actions.some((a) => a.selected)}
                         on:click={() => applyMessageActions(msg)}
                       >
-                        {applyingId === msg.id ? 'Aplicando tudo…' : `✓ Aplicar ${msg.actions.filter((a) => a.selected).length} ação(ões) no financeiro`}
+                        {applyingId === msg.id ? 'Atualizando painel…' : `✓ Aplicar ${msg.actions.filter((a) => a.selected).length} atualização(ões)`}
                       </button>
                     {/if}
                   </div>
                 {/if}
-              </div>
-            {:else}
-              <div class="chat-empty">
-                <b>Me conte sua vida financeira ou atualize seu mês!</b>
-                <p>Exemplos: <i>“Já paguei o aluguel e amortizei R$ 500 no empréstimo do Nubank”</i>, <i>“Guardei R$ 400 na reserva”</i> ou <i>“Lembre que em julho recebo férias”</i>.</p>
-                <small>Tudo fica salvo no banco e sempre pede sua confirmação em 1 clique antes de alterar seu financeiro.</small>
-              </div>
-            {/each}
-          {/if}
-          {#if sending}<div class="msg"><small>✨ Analisando seus números e montando as ações…</small></div>{/if}
-        </div>
 
-        <form class="chat-composer" on:submit|preventDefault={() => send()}>
-          <textarea
-            rows="2"
-            bind:value={input}
-            disabled={sending}
-            placeholder={listening ? '🎤 Ouvindo em português… fale seu lançamento ou pergunta!' : "Ex.: 'Já paguei a luz', 'Amortizei R$ 500 no Nubank', 'Lembre que em julho recebo férias'… (Ctrl+Enter)"}
-            on:keydown={(e) => {
-              if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && !e.isComposing) {
-                e.preventDefault();
-                void send();
-              }
-            }}
-          ></textarea>
-          {#if voiceSupported}
-            <button
-              type="button"
-              class="voice-btn"
-              class:is-listening={listening}
-              aria-pressed={listening}
-              aria-label={listening ? 'Parar gravação de voz' : 'Falar pelo microfone'}
-              title={listening ? 'Parar gravação' : 'Falar pelo microfone (PT-BR)'}
-              disabled={sending}
-              on:click={toggleVoice}
-            >
-              {listening ? '⏹' : '🎤'}
-            </button>
-          {/if}
-          <button type="submit" class="primary" disabled={sending || input.trim().length < 2}>
-            {sending ? 'Pensando…' : '✨ Enviar'}
-          </button>
-        </form>
-      </div>
-
-      <!-- Persistent AI Memory Card -->
-      <div class="panel memory-panel">
-        <div class="panel-head">
-          <div>
-            <p class="over">🧠 MEMÓRIA PERMANENTE DA IA</p>
-            <h3>Fatos, metas e eventos que a IA lembra sempre</h3>
-          </div>
-        </div>
-        <form class="memory-form" on:submit|preventDefault={addMemory}>
-          <select bind:value={newMemoryCat} aria-label="Categoria da memória">
-            <option value="lembrete">Lembrete</option>
-            <option value="meta">Meta</option>
-            <option value="evento">Evento</option>
-            <option value="preferencia">Preferência</option>
-          </select>
-          <input
-            type="text"
-            maxlength="500"
-            bind:value={newMemoryText}
-            placeholder="Ex.: Em julho recebo férias; quero quitar o Nubank antes de viajar…"
-          />
-          <button type="submit" class="mini primary" disabled={savingMemory || newMemoryText.trim().length < 2}>
-            {savingMemory ? '…' : '＋ Salvar'}
-          </button>
-        </form>
-        {#if plan?.memories?.length}
-          <ul class="memory-list">
-            {#each plan.memories as mem (mem.id)}
-              <li>
-                <span class="mem-tag">{memoryCategoryLabels[mem.category] || 'Lembrete'}</span>
-                <span class="mem-text">{mem.text}</span>
-                <button type="button" class="mem-del" aria-label="Remover memória" title="Remover memória" on:click={() => removeMemory(mem.id)}>&times;</button>
-              </li>
-            {/each}
-          </ul>
-        {:else}
-          <small>Nenhuma memória salva ainda. Você pode adicionar aqui ou dizer no chat “Lembre que…”.</small>
-        {/if}
-      </div>
-    </div>
-
-    <!-- RIGHT COLUMN: BRIEFING + HEALTH + LOAN PLAN + ALLOCATION + CHECKLIST -->
-    <div class="plan-col">
-      {#if loadingPlan && !plan}
-        <div class="panel"><p>Calculando seu plano financeiro personalizado…</p></div>
-      {:else if plan}
-        <!-- Automatic Weekly / Monthly Briefing -->
-        {#if plan.briefing}
-          <div class="panel briefing-card">
-            <div class="panel-head">
-              <div>
-                <p class="over">📰 {plan.briefing.period_label.toUpperCase()}</p>
-                <h3>{plan.briefing.headline}</h3>
+                {#if msg.source}
+                  <small class="msg-meta">{msg.source === 'gemini' ? '✨ Gemini' : '⚡ Motor local'}</small>
+                {/if}
               </div>
             </div>
+          {/each}
+        {/if}
+
+        {#if sending}
+          <div class="bubble-row">
+            <div class="bubble typing">
+              <span></span><span></span><span></span>
+            </div>
+          </div>
+        {/if}
+      </div>
+
+      <!-- Quick Prompt Pills (horizontal scroll on mobile) -->
+      <div class="prompt-rail">
+        {#each quickPrompts as tpl}
+          <button
+            type="button"
+            class="chip"
+            disabled={sending}
+            on:click={() => {
+              if (tpl.prefillOnly) input = tpl.text;
+              else void send(tpl.text);
+            }}
+          >
+            {tpl.label}
+          </button>
+        {/each}
+      </div>
+
+      <!-- Modern Rounded Chat Composer -->
+      <form class="chat-composer" on:submit|preventDefault={() => send()}>
+        <textarea
+          rows="1"
+          bind:value={input}
+          disabled={sending}
+          placeholder={listening ? '🎤 Ouvindo em português…' : 'Converse ou diga o que aconteceu hoje…'}
+          on:keydown={(e) => {
+            if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+              e.preventDefault();
+              void send();
+            }
+          }}
+        ></textarea>
+        {#if voiceSupported}
+          <button
+            type="button"
+            class="icon-action voice-btn"
+            class:is-listening={listening}
+            aria-pressed={listening}
+            aria-label={listening ? 'Parar voz' : 'Falar pelo microfone'}
+            disabled={sending}
+            on:click={toggleVoice}
+          >
+            {listening ? '⏹' : '🎤'}
+          </button>
+        {/if}
+        <button type="submit" class="icon-action send-btn primary" aria-label="Enviar mensagem" disabled={sending || input.trim().length < 2}>
+          ↑
+        </button>
+      </form>
+    </div>
+
+    <!-- PLAN & MEMORY SIDEBAR / SECOND TAB ON MOBILE -->
+    <div class="plan-col" class:mobile-hidden={mobileView !== 'plan'}>
+      {#if loadingPlan && !plan}
+        <div class="panel"><small>Calculando plano…</small></div>
+      {:else if plan}
+        {#if plan.briefing}
+          <div class="panel briefing-card">
+            <p class="over">📰 {plan.briefing.period_label.toUpperCase()}</p>
+            <h3>{plan.briefing.headline}</h3>
             <div class="briefing-metrics">
               <div>
                 <small>Gasto no mês</small>
                 <b>{money(plan.briefing.spent_this_month, $hideValues)}</b>
                 {#if plan.briefing.delta_pct !== null}
                   <small data-flow={plan.briefing.delta_pct > 0 ? 'expense' : 'income'}>
-                    {plan.briefing.delta_pct > 0 ? '+' : ''}{plan.briefing.delta_pct}% vs mês anterior
+                    {plan.briefing.delta_pct > 0 ? '+' : ''}{plan.briefing.delta_pct}%
                   </small>
                 {/if}
               </div>
               <div>
-                <small>Vence em 5 dias</small>
+                <small>Vence em 5d</small>
                 <b>{plan.briefing.upcoming_5d_count} conta(s)</b>
                 <small>{money(plan.briefing.upcoming_5d_total, $hideValues)}</small>
               </div>
               <div>
-                <small>Amortização extra</small>
+                <small>Amortização</small>
                 <b data-flow="income">{money(plan.briefing.amortization_opportunity, $hideValues)}</b>
-                <small>potencial no mês</small>
               </div>
             </div>
             <ul class="briefing-list">
-              {#each plan.briefing.highlights as item}
-                <li>{item}</li>
-              {/each}
+              {#each plan.briefing.highlights as item}<li>{item}</li>{/each}
             </ul>
           </div>
         {/if}
 
-        <!-- Health Score -->
-        <div class="panel health-card">
-          <div class="health-top">
-            <div>
-              <p class="over">SAÚDE FINANCEIRA</p>
-              <h3>{plan.health.grade} · {plan.health.score}/100</h3>
-              <small>Runway: <b>{plan.health.runway_months} meses</b> · Dívidas/Renda: <b>{plan.health.debt_to_income_pct}%</b> · Poupança: <b>{plan.health.savings_rate_pct}%</b></small>
-            </div>
-            <div class="score-ring" style:--pct={`${plan.health.score}%`}>
-              <span>{plan.health.score}</span>
-            </div>
-          </div>
-        </div>
-
         <!-- Loan Payoff Plan -->
-        <div class="panel loan-plan-card">
+        <div class="panel">
           <div class="panel-head">
             <div>
-              <p class="over">PLANO DE QUITAÇÃO DE EMPRÉSTIMOS ({plan.loan_plan.strategy.toUpperCase()})</p>
-              <h3>{plan.snapshot.active_loans_count > 0 ? `${plan.snapshot.active_loans_count} empréstimo(s) ativo(s) · ${money(plan.snapshot.total_debt, $hideValues)}` : 'Nenhum empréstimo ativo'}</h3>
+              <p class="over">PLANO DE QUITAÇÃO ({plan.loan_plan.strategy.toUpperCase()})</p>
+              <h3>{plan.snapshot.active_loans_count > 0 ? `${plan.snapshot.active_loans_count} empréstimo(s) · ${money(plan.snapshot.total_debt, $hideValues)}` : 'Sem empréstimos ativos'}</h3>
             </div>
-            <button type="button" class="mini" on:click={() => goTo('Patrimônio', 'Dívidas')}>Gerenciar →</button>
+            <button type="button" class="ctrl-btn" on:click={() => goTo('Patrimônio', 'Dívidas')}>Gerenciar →</button>
           </div>
 
           {#if plan.loan_plan.priority_loan}
             {@const pl = plan.loan_plan.priority_loan}
             <div class="priority-box">
               <div>
-                <small>🎯 PRIORIDADE #1 PARA ATACAR AGORA</small>
-                <strong>{pl.name} · {pl.interest_rate_monthly}% a.m. ({pl.interest_rate_annual}% a.a.)</strong>
-                <small>Saldo: {money(pl.balance, $hideValues)} · Parcela mínima: {money(pl.min_payment, $hideValues)}/mês</small>
+                <small>🎯 PRIORIDADE #1</small>
+                <strong>{pl.name} · {pl.interest_rate_monthly}% a.m.</strong>
+                <small>Saldo {money(pl.balance, $hideValues)} · Parcela {money(pl.min_payment, $hideValues)}</small>
               </div>
-              <div class="priority-metric">
-                <small>Amortização extra sugerida</small>
-                <strong data-flow="income">+{money(plan.loan_plan.recommended_extra_monthly, $hideValues)}/mês</strong>
-              </div>
-            </div>
-
-            <div class="savings-grid">
-              <div><small>Livre de dívidas em</small><b>{plan.loan_plan.ai_months} meses ({plan.loan_plan.debt_free_label})</b></div>
-              <div><small>Tempo economizado</small><b data-flow="income">{plan.loan_plan.months_saved} mês(es)</b></div>
-              <div><small>Juros economizados</small><b data-flow="income">{money(plan.loan_plan.interest_saved, $hideValues)}</b></div>
+              <strong data-flow="income">+{money(plan.loan_plan.recommended_extra_monthly, $hideValues)}/mês</strong>
             </div>
 
             {#if priorityWhatIf}
               <div class="whatif-box">
-                <small class="whatif-title">🎛 Simulador rápido: “E se eu amortizar mais em {pl.name}?”</small>
+                <small><b>🎛 Simular amortização extra em {pl.name}</b></small>
                 <div class="whatif-sliders">
                   <label>
-                    <span>Extra mensal: <b>R$ {whatIfExtra.toLocaleString('pt-BR')}/mês</b></span>
+                    <span>Mensal: <b>R$ {whatIfExtra.toLocaleString('pt-BR')}</b></span>
                     <input type="range" min="0" max="4000" step="50" bind:value={whatIfExtra} />
                   </label>
                   <label>
-                    <span>Aporte pontual hoje: <b>R$ {whatIfLump.toLocaleString('pt-BR')}</b></span>
+                    <span>Pontual: <b>R$ {whatIfLump.toLocaleString('pt-BR')}</b></span>
                     <input type="range" min="0" max="15000" step="100" bind:value={whatIfLump} />
                   </label>
                 </div>
                 <small>
-                  Quita em <b>{priorityWhatIf.reduceTerm.months} meses ({priorityWhatIf.reduceTerm.payoffLabel})</b>
-                  · Corta <b data-flow="income">{priorityWhatIf.reduceTerm.monthsSaved} mês(es)</b>
-                  · Economiza <b data-flow="income">{money(priorityWhatIf.reduceTerm.interestSaved, $hideValues)}</b> em juros!
+                  Quita em <b>{priorityWhatIf.reduceTerm.months}m ({priorityWhatIf.reduceTerm.payoffLabel})</b> · Economiza <b data-flow="income">{money(priorityWhatIf.reduceTerm.interestSaved, $hideValues)}</b>
                 </small>
               </div>
             {/if}
           {/if}
-
           <p class="verdict">{plan.loan_plan.verdict}</p>
         </div>
 
-        <!-- Smart Salary Allocation -->
-        <div class="panel">
-          <div class="panel-head">
-            <div>
-              <p class="over">DISTRIBUIÇÃO INTELIGENTE DO PRÓXIMO SALÁRIO</p>
-              <h3>Base: {money(plan.snapshot.expected_income, $hideValues)}/mês</h3>
-            </div>
-          </div>
-          {#if plan.salary_allocation.length}
+        <!-- Salary Allocation -->
+        {#if plan.salary_allocation.length}
+          <div class="panel">
+            <p class="over">RATEIO INTELIGENTE DO SALÁRIO</p>
+            <h3>Base: {money(plan.snapshot.expected_income, $hideValues)}/mês</h3>
             <div class="alloc-list">
               {#each plan.salary_allocation as item}
                 {@const pct = Math.round((item.amount / allocTotal) * 100)}
-                <div class="alloc-row">
+                <div>
                   <div class="alloc-head">
                     <span>{item.label} <small class="inline">({pct}%)</small></span>
                     <b>{money(item.amount, $hideValues)}</b>
@@ -708,33 +724,35 @@
                 </div>
               {/each}
             </div>
-          {:else}
-            <small>Informe seu salário no chat ao lado ou em "Meu perfil" para eu distribuir automaticamente suas contas, empréstimos, reserva e investimentos.</small>
-          {/if}
-        </div>
+          </div>
+        {/if}
 
-        <!-- Action Checklist -->
-        <div class="panel">
-          <p class="over">PRÓXIMOS PASSOS RECOMENDADOS</p>
-          {#each plan.checklist as item}
-            <button
-              type="button"
-              class="check-row"
-              on:click={() => {
-                if (item.target === 'Patrimônio') goTo('Patrimônio', 'Dívidas');
-                else if (item.target !== 'Assistente') goTo(item.target);
-              }}
-            >
-              <span class="prio" class:high={item.priority === 'high'} class:med={item.priority === 'medium'}></span>
-              <span class="check-body">
-                <b>{item.title}</b>
-                <small>{item.detail}</small>
-              </span>
-              <span aria-hidden="true">→</span>
-            </button>
+        <!-- Persistent AI Memory -->
+        <div class="panel memory-panel">
+          <p class="over">🧠 MEMÓRIA PERMANENTE DA IA</p>
+          <form class="memory-form" on:submit|preventDefault={addMemory}>
+            <select bind:value={newMemoryCat} aria-label="Categoria da memória">
+              <option value="lembrete">Lembrete</option>
+              <option value="meta">Meta</option>
+              <option value="evento">Evento</option>
+              <option value="preferencia">Preferência</option>
+            </select>
+            <input type="text" maxlength="500" bind:value={newMemoryText} placeholder="Ex.: Em julho recebo férias…" />
+            <button type="submit" class="ctrl-btn primary" disabled={savingMemory || newMemoryText.trim().length < 2}>＋</button>
+          </form>
+          {#if plan.memories?.length}
+            <ul class="memory-list">
+              {#each plan.memories as mem (mem.id)}
+                <li>
+                  <span class="mem-tag">{memoryCategoryLabels[mem.category] || 'Lembrete'}</span>
+                  <span class="mem-text">{mem.text}</span>
+                  <button type="button" class="mem-del" aria-label="Remover memória" on:click={() => removeMemory(mem.id)}>&times;</button>
+                </li>
+              {/each}
+            </ul>
           {:else}
-            <small>Tudo em dia no momento!</small>
-          {/each}
+            <small>Diga “Lembre que…” no chat ou salve aqui fatos importantes da sua vida financeira.</small>
+          {/if}
         </div>
       {/if}
     </div>
@@ -742,72 +760,223 @@
 </section>
 
 <style>
-  .assistant-shell { display: grid; gap: 1rem; margin-top: .5rem; }
-  .hero { background: linear-gradient(125deg, #272557, #463da1); color: white; border-radius: 18px; padding: clamp(1.1rem, 2vw, 1.5rem); display: flex; align-items: center; justify-content: space-between; gap: 1rem; flex-wrap: wrap; }
-  .hero-top-line { display: flex; align-items: center; gap: .6rem; flex-wrap: wrap; margin-bottom: .3rem; }
-  .hero .over { color: #c7d2fe; font-size: .7rem; font-weight: 750; letter-spacing: .12em; text-transform: uppercase; margin: 0; }
-  .ai-status-pill { display: inline-flex; align-items: center; gap: .4rem; font-size: .72rem; font-weight: 700; padding: .22rem .6rem; border-radius: 99px; background: rgba(251, 191, 36, .18); color: #fde68a; border: 1px solid rgba(251, 191, 36, .42); cursor: pointer; }
-  .ai-status-pill.is-gemini { background: rgba(16, 185, 129, .2); color: #a7f3d0; border-color: rgba(16, 185, 129, .45); }
-  .ai-status-pill .dot { width: 7px; height: 7px; border-radius: 99px; background: currentColor; }
-  .hero h2 { font-size: 1.35rem; font-weight: 800; letter-spacing: -.03em; }
-  .hero .sub { font-size: .86rem; color: #e0e7ff; max-width: 44rem; margin-top: .3rem; }
-  .hero-actions { display: flex; gap: .5rem; flex-wrap: wrap; }
-  .hero-actions button { background: rgba(255, 255, 255, .14); color: white; border: 1px solid rgba(255, 255, 255, .28); }
-  .hero-actions button.primary { background: white; color: #312e81; border-color: white; }
+  .assistant-shell { display: grid; gap: .75rem; }
 
-  .ai-hint-box { background: var(--card); border: 1px solid var(--line); border-left: 4px solid #4940bb; border-radius: 12px; padding: .85rem 1rem; display: flex; align-items: center; justify-content: space-between; gap: .75rem; flex-wrap: wrap; }
-  .ai-hint-box code { background: var(--soft); padding: .08rem .35rem; border-radius: 5px; font-size: .76rem; }
+  .bot-topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: .75rem;
+    flex-wrap: wrap;
+    padding: .85rem 1rem;
+    border-radius: 18px;
+    background: var(--card);
+    border: 1px solid var(--line);
+  }
+  .bot-id { display: flex; align-items: center; gap: .7rem; min-width: 0; }
+  .bot-avatar { width: 38px; height: 38px; border-radius: 11px; flex-shrink: 0; }
+  .bot-title { min-width: 0; }
+  .bot-name-row { display: flex; align-items: center; gap: .45rem; flex-wrap: wrap; }
+  .bot-topbar h2 { font-size: 1.02rem; font-weight: 800; letter-spacing: -.03em; margin: 0; }
+  .bot-controls { display: flex; align-items: center; gap: .4rem; flex-wrap: wrap; }
 
-  .notice { background: var(--soft); border-left: 3px solid #368b70; border-radius: 10px; padding: .85rem 1rem; }
-  .error-box { background: var(--finance-expense-soft); color: var(--finance-expense); border-radius: 10px; padding: .85rem 1rem; }
+  .status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: .35rem;
+    font-size: .68rem;
+    font-weight: 750;
+    padding: .16rem .52rem;
+    border-radius: 99px;
+    border: 1px solid var(--line);
+    background: var(--finance-warn-soft);
+    color: var(--finance-warn);
+  }
+  .status-pill.is-gemini { background: var(--finance-income-soft); color: var(--finance-income); border-color: transparent; }
+  .status-pill .dot { width: 6px; height: 6px; border-radius: 99px; background: currentColor; }
 
-  .profile-panel { background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 1.1rem; display: grid; gap: .8rem; }
-  .four-col { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr)); gap: .75rem; }
-  .profile-foot { display: flex; gap: .75rem; align-items: end; flex-wrap: wrap; }
-
-  .cockpit-grid { display: grid; gap: 1rem; align-items: start; }
-  .left-col, .plan-col { display: grid; gap: 1rem; min-width: 0; }
-  .panel { background: var(--card); border: 1px solid var(--line); border-radius: 18px; padding: 1.2rem; min-width: 0; }
-  .panel-head { display: flex; align-items: flex-start; justify-content: space-between; gap: .6rem; flex-wrap: wrap; margin-bottom: .75rem; }
-  .over { color: #616697; font-size: .68rem; font-weight: 750; text-transform: uppercase; letter-spacing: .12em; margin-bottom: .25rem; }
-  :global(html.dark) .over { color: #b9b8ed; }
-  h3 { font-size: 1.05rem; font-weight: 750; }
-  small { display: block; color: var(--muted); font-size: .78rem; }
-  small.inline { display: inline; }
-
-  button, input, select, textarea { color: inherit; background: var(--card); border: 1px solid var(--line); border-radius: 9px; padding: .52rem .75rem; font-size: .84rem; }
-  button { font-weight: 650; cursor: pointer; }
-  button.primary { background: #4940bb; color: white; border-color: #4940bb; }
-  button:disabled { opacity: .5; cursor: not-allowed; }
-  .mini { padding: .3rem .6rem; font-size: .76rem; }
-  label { display: grid; gap: .3rem; font-size: .8rem; font-weight: 650; }
-
-  /* Chat panel */
-  .chat-panel { display: grid; gap: .8rem; }
-  .chat-head-actions { display: flex; align-items: center; gap: .4rem; flex-wrap: wrap; }
+  .ctrl-btn { padding: .38rem .68rem; font-size: .76rem; font-weight: 700; border-radius: 10px; border: 1px solid var(--line); background: var(--soft); color: inherit; cursor: pointer; }
+  .ctrl-btn.primary { background: #4f46e5; border-color: #4f46e5; color: white; }
   .auto-pill.is-on { background: var(--finance-income-soft); color: var(--finance-income); border-color: var(--finance-income); }
-  .chip-row { display: flex; gap: .4rem; flex-wrap: wrap; }
-  .chip { background: var(--soft); font-size: .76rem; padding: .38rem .65rem; }
-  .chat-feed { display: grid; gap: .75rem; max-height: 460px; overflow-y: auto; padding: .85rem; background: var(--soft); border: 1px solid var(--line); border-radius: 14px; }
-  .chat-empty { display: grid; gap: .45rem; font-size: .85rem; color: var(--muted); padding: .5rem; }
-  .chat-empty b { color: inherit; }
-  .msg { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: .85rem 1rem; max-width: 95%; justify-self: start; display: grid; gap: .45rem; }
-  .msg.user { background: #4940bb; color: white; border-color: #4940bb; justify-self: end; }
-  .msg-text { white-space: pre-wrap; font-size: .86rem; line-height: 1.5; }
-  .msg-meta { font-size: .7rem; opacity: .75; }
 
-  .actions-card { margin-top: .35rem; padding: .8rem; border-radius: 12px; background: var(--soft); border: 1px solid #4940bb; display: grid; gap: .45rem; color: inherit; }
-  .actions-card-head { display: flex; align-items: center; justify-content: space-between; gap: .5rem; font-size: .82rem; }
-  .badge-ok { background: var(--finance-income-soft); color: var(--finance-income); font-size: .72rem; font-weight: 700; padding: .15rem .5rem; border-radius: 99px; }
-  .act-row { display: flex; align-items: flex-start; gap: .45rem; font-weight: 500; font-size: .8rem; cursor: pointer; }
-  .act-type { background: var(--card); border: 1px solid var(--line); border-radius: 6px; padding: .08rem .4rem; font-size: .68rem; font-weight: 700; white-space: nowrap; }
+  .live-strip { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .5rem; }
+  .live-pill {
+    text-align: left;
+    padding: .6rem .75rem;
+    border-radius: 14px;
+    border: 1px solid var(--line);
+    background: var(--card);
+    color: inherit;
+    cursor: pointer;
+    min-width: 0;
+  }
+  .live-pill b { display: block; font-size: .88rem; margin-top: .1rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  .mobile-switch {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: .3rem;
+    padding: .25rem;
+    border-radius: 14px;
+    background: var(--soft);
+    border: 1px solid var(--line);
+  }
+  .mobile-switch button {
+    border: 0;
+    background: transparent;
+    padding: .5rem .75rem;
+    border-radius: 10px;
+    font-size: .8rem;
+    font-weight: 700;
+    color: var(--muted);
+  }
+  .mobile-switch button[aria-selected="true"] {
+    background: var(--card);
+    color: inherit;
+    box-shadow: 0 2px 6px rgba(15, 23, 42, .08);
+  }
+
+  .ai-hint-box { background: var(--card); border: 1px solid var(--line); border-left: 3px solid #4f46e5; border-radius: 14px; padding: .75rem .9rem; display: flex; align-items: center; justify-content: space-between; gap: .6rem; flex-wrap: wrap; }
+  .ai-hint-box code { background: var(--soft); padding: .08rem .35rem; border-radius: 5px; font-size: .74rem; }
+  .error-box { background: var(--finance-expense-soft); color: var(--finance-expense); border-radius: 12px; padding: .75rem .9rem; font-size: .84rem; }
+
+  .profile-panel { background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 1rem; display: grid; gap: .75rem; }
+  .four-col { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr)); gap: .65rem; }
+  .profile-foot { display: flex; gap: .65rem; align-items: end; flex-wrap: wrap; }
+
+  .cockpit-grid { display: grid; gap: .85rem; align-items: start; }
+  .chat-stage {
+    display: grid;
+    grid-template-rows: minmax(340px, 1fr) auto auto;
+    gap: .6rem;
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 20px;
+    padding: .85rem;
+    min-height: 520px;
+  }
+
+  .chat-feed {
+    display: flex;
+    flex-direction: column;
+    gap: .7rem;
+    overflow-y: auto;
+    max-height: 58vh;
+    padding: .35rem .25rem;
+    scroll-behavior: smooth;
+  }
+
+  .chat-welcome {
+    margin: auto;
+    text-align: center;
+    max-width: 380px;
+    padding: 1.5rem .75rem;
+    display: grid;
+    justify-items: center;
+    gap: .55rem;
+  }
+  .welcome-logo { width: 48px; height: 48px; border-radius: 14px; box-shadow: 0 10px 24px -6px rgba(79, 70, 229, .4); }
+  .chat-welcome h3 { font-size: 1.08rem; font-weight: 800; letter-spacing: -.03em; margin: 0; }
+  .chat-welcome p { font-size: .83rem; color: var(--muted); line-height: 1.5; margin: 0; }
+  .capabilities { display: flex; flex-wrap: wrap; justify-content: center; gap: .35rem; margin-top: .25rem; }
+  .capabilities span { font-size: .72rem; font-weight: 650; padding: .24rem .55rem; border-radius: 99px; background: var(--soft); border: 1px solid var(--line); }
+
+  .bubble-row { display: flex; justify-content: flex-start; }
+  .bubble-row.is-user { justify-content: flex-end; }
+  .bubble {
+    max-width: 88%;
+    padding: .75rem .95rem;
+    border-radius: 18px 18px 18px 6px;
+    background: var(--soft);
+    border: 1px solid var(--line);
+    display: grid;
+    gap: .45rem;
+  }
+  .bubble.user {
+    border-radius: 18px 18px 6px 18px;
+    background: linear-gradient(135deg, #4338ca, #4f46e5);
+    border-color: transparent;
+    color: white;
+  }
+  .msg-plain { white-space: pre-wrap; font-size: .86rem; line-height: 1.48; }
+  .msg-rich { font-size: .86rem; line-height: 1.52; display: grid; gap: .35rem; }
+  .msg-rich :global(p) { margin: 0; }
+  .msg-rich :global(ul) { margin: .1rem 0; padding-left: 1.15rem; display: grid; gap: .25rem; }
+  .msg-meta { font-size: .68rem; opacity: .65; }
+
+  .bubble.typing { display: inline-flex; align-items: center; gap: .35rem; padding: .85rem 1rem; }
+  .bubble.typing span { width: 7px; height: 7px; border-radius: 99px; background: var(--muted); animation: dot-bounce 1s infinite ease-in-out; }
+  .bubble.typing span:nth-child(2) { animation-delay: .15s; }
+  .bubble.typing span:nth-child(3) { animation-delay: .3s; }
+  @keyframes dot-bounce { 0%, 80%, 100% { transform: scale(.7); opacity: .45; } 40% { transform: scale(1); opacity: 1; } }
+
+  .actions-card { margin-top: .25rem; padding: .75rem; border-radius: 14px; background: var(--card); border: 1px solid #4f46e5; display: grid; gap: .45rem; color: inherit; }
+  .actions-card-head { display: flex; align-items: center; justify-content: space-between; gap: .5rem; font-size: .8rem; }
+  .badge-ok { background: var(--finance-income-soft); color: var(--finance-income); font-size: .7rem; font-weight: 750; padding: .14rem .5rem; border-radius: 99px; }
+  .act-row { display: flex; align-items: flex-start; gap: .45rem; font-weight: 500; font-size: .79rem; cursor: pointer; }
+  .act-type { background: var(--soft); border: 1px solid var(--line); border-radius: 6px; padding: .08rem .38rem; font-size: .66rem; font-weight: 750; white-space: nowrap; }
   .act-label { flex: 1; }
-  .apply-btn { margin-top: .25rem; }
+  .apply-btn { margin-top: .2rem; width: 100%; }
 
-  .chat-composer { display: flex; gap: .55rem; align-items: stretch; }
-  .chat-composer textarea { flex: 1; resize: vertical; min-height: 56px; }
-  .voice-btn { position: relative; min-width: 48px; font-size: 1.1rem; display: inline-grid; place-items: center; }
+  .prompt-rail {
+    display: flex;
+    gap: .4rem;
+    overflow-x: auto;
+    padding-bottom: .15rem;
+    scrollbar-width: none;
+  }
+  .prompt-rail::-webkit-scrollbar { display: none; }
+  .chip {
+    flex-shrink: 0;
+    background: var(--soft);
+    border: 1px solid var(--line);
+    border-radius: 99px;
+    font-size: .74rem;
+    font-weight: 650;
+    padding: .36rem .72rem;
+    color: inherit;
+    cursor: pointer;
+  }
+
+  .chat-composer {
+    display: flex;
+    align-items: center;
+    gap: .45rem;
+    padding: .4rem .45rem .4rem .8rem;
+    border-radius: 999px;
+    background: var(--soft);
+    border: 1px solid var(--line);
+  }
+  .chat-composer textarea {
+    flex: 1;
+    border: 0;
+    background: transparent;
+    resize: none;
+    padding: .35rem 0;
+    font-size: .88rem;
+    line-height: 1.35;
+    max-height: 92px;
+    color: inherit;
+    outline: none;
+  }
+  .icon-action {
+    width: 40px;
+    height: 40px;
+    min-width: 40px;
+    padding: 0;
+    border-radius: 999px;
+    display: grid;
+    place-items: center;
+    font-size: 1.05rem;
+    border: 1px solid var(--line);
+    background: var(--card);
+    color: inherit;
+    cursor: pointer;
+  }
+  .send-btn { background: #4f46e5; border-color: #4f46e5; color: white; font-weight: 800; font-size: 1.1rem; }
+  .voice-btn { position: relative; }
   .voice-btn.is-listening { background: #ef4444; border-color: #ef4444; color: white; }
+
   @media (prefers-reduced-motion: no-preference) {
     .voice-btn.is-listening::after {
       content: '';
@@ -822,73 +991,64 @@
       from { transform: scale(1); opacity: 0.7; }
       to { transform: scale(1.28); opacity: 0; }
     }
-    .act-row {
-      animation: act-enter 200ms var(--ease-out, ease-out) both;
-    }
-    .act-row:nth-child(2) { animation-delay: 0ms; }
-    .act-row:nth-child(3) { animation-delay: 40ms; }
-    .act-row:nth-child(4) { animation-delay: 80ms; }
-    .act-row:nth-child(5) { animation-delay: 120ms; }
-    .act-row:nth-child(6) { animation-delay: 160ms; }
-    @keyframes act-enter {
-      from { opacity: 0; transform: translateY(5px); }
-      to { opacity: 1; transform: translateY(0); }
-    }
   }
-  .whatif-box { margin-top: .75rem; padding: .75rem .85rem; background: var(--soft); border: 1px dashed var(--line); border-radius: 12px; display: grid; gap: .55rem; }
-  .whatif-title { font-weight: 750; color: inherit; }
-  .whatif-sliders { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr)); gap: .6rem; }
-  .whatif-sliders input[type="range"] { padding: 0; border: 0; background: transparent; accent-color: #4940bb; }
 
-  /* Memory card */
-  .memory-panel { display: grid; gap: .7rem; }
-  .memory-form { display: flex; gap: .45rem; flex-wrap: wrap; }
-  .memory-form select { flex: 0 0 auto; }
-  .memory-form input { flex: 1; min-width: 180px; }
-  .memory-list { list-style: none; margin: 0; padding: 0; display: grid; gap: .4rem; }
-  .memory-list li { display: flex; align-items: center; gap: .55rem; padding: .5rem .65rem; background: var(--soft); border: 1px solid var(--line); border-radius: 10px; font-size: .82rem; }
-  .mem-tag { background: var(--card); border: 1px solid var(--line); border-radius: 6px; padding: .1rem .42rem; font-size: .68rem; font-weight: 750; color: var(--muted); white-space: nowrap; }
-  .mem-text { flex: 1; min-width: 0; }
-  .mem-del { border: 0; background: transparent; color: var(--muted); padding: .1rem .4rem; font-size: 1.1rem; line-height: 1; border-radius: 99px; }
-  .mem-del:hover { background: var(--finance-expense-soft); color: var(--finance-expense); }
+  /* Plan & Memory Column */
+  .plan-col { display: grid; gap: .85rem; min-width: 0; }
+  .panel { background: var(--card); border: 1px solid var(--line); border-radius: 18px; padding: 1.05rem; min-width: 0; }
+  .panel-head { display: flex; align-items: flex-start; justify-content: space-between; gap: .5rem; flex-wrap: wrap; margin-bottom: .65rem; }
+  .over { color: #616697; font-size: .66rem; font-weight: 800; text-transform: uppercase; letter-spacing: .12em; margin-bottom: .2rem; }
+  :global(html.dark) .over { color: #b9b8ed; }
+  h3 { font-size: .98rem; font-weight: 750; margin: 0; }
+  small { display: block; color: var(--muted); font-size: .76rem; }
+  small.inline { display: inline; }
 
-  /* Briefing card */
-  .briefing-card { border-left: 4px solid #4940bb; }
-  .briefing-metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .55rem; padding: .65rem; background: var(--soft); border-radius: 10px; margin-bottom: .7rem; }
-  .briefing-metrics b { display: block; font-size: .96rem; margin-top: .1rem; }
-  .briefing-list { margin: 0; padding-left: 1.15rem; display: grid; gap: .35rem; font-size: .82rem; color: var(--muted); line-height: 1.45; }
+  button, input, select { color: inherit; background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: .5rem .72rem; font-size: .84rem; }
+  button.primary { background: #4f46e5; color: white; border-color: #4f46e5; font-weight: 700; }
+  button:disabled { opacity: .48; cursor: not-allowed; }
+  label { display: grid; gap: .28rem; font-size: .78rem; font-weight: 650; }
 
-  /* Health & Plan cards */
-  .health-top { display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
-  .score-ring { width: 58px; height: 58px; border-radius: 99px; display: grid; place-items: center; font-weight: 800; font-size: 1.15rem; background: radial-gradient(closest-side, var(--card) 74%, transparent 75% 100%), conic-gradient(#4940bb var(--pct), var(--line) 0); flex-shrink: 0; }
-  .priority-box { background: var(--soft); border: 1px solid var(--line); border-left: 4px solid var(--finance-expense-chart); border-radius: 12px; padding: .85rem; display: flex; align-items: center; justify-content: space-between; gap: .75rem; flex-wrap: wrap; }
-  .priority-metric { text-align: right; }
-  .priority-metric strong { font-size: 1.15rem; }
-  .savings-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .6rem; margin-top: .75rem; padding: .7rem; background: var(--soft); border-radius: 10px; font-size: .84rem; }
-  .verdict { margin-top: .75rem; font-size: .82rem; color: var(--muted); line-height: 1.45; }
+  .briefing-card { border-left: 3px solid #4f46e5; }
+  .briefing-metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .45rem; padding: .6rem; background: var(--soft); border-radius: 12px; margin: .6rem 0; }
+  .briefing-metrics b { display: block; font-size: .88rem; margin-top: .1rem; }
+  .briefing-list { margin: 0; padding-left: 1.1rem; display: grid; gap: .3rem; font-size: .8rem; color: var(--muted); }
 
-  .alloc-list { display: grid; gap: .65rem; }
-  .alloc-head { display: flex; justify-content: space-between; font-size: .82rem; margin-bottom: .25rem; }
-  .track { height: 7px; background: var(--line); border-radius: 99px; overflow: hidden; }
+  .priority-box { background: var(--soft); border: 1px solid var(--line); border-left: 3px solid var(--finance-expense-chart); border-radius: 12px; padding: .75rem; display: flex; align-items: center; justify-content: space-between; gap: .6rem; flex-wrap: wrap; }
+  .whatif-box { margin-top: .65rem; padding: .7rem; background: var(--soft); border: 1px dashed var(--line); border-radius: 12px; display: grid; gap: .5rem; }
+  .whatif-sliders { display: grid; grid-template-columns: 1fr 1fr; gap: .55rem; }
+  .whatif-sliders input[type="range"] { padding: 0; border: 0; background: transparent; accent-color: #4f46e5; }
+  .verdict { margin-top: .65rem; font-size: .8rem; color: var(--muted); line-height: 1.45; }
+
+  .alloc-list { display: grid; gap: .55rem; margin-top: .6rem; }
+  .alloc-head { display: flex; justify-content: space-between; font-size: .8rem; margin-bottom: .2rem; }
+  .track { height: 6px; background: var(--line); border-radius: 99px; overflow: hidden; }
   .track i { display: block; height: 100%; border-radius: 99px; }
   .bar-essential { background: #64748b; }
   .bar-debt { background: #ef4444; }
-  .bar-debt_attack { background: #4940bb; }
+  .bar-debt_attack { background: #4f46e5; }
   .bar-sinking { background: #f59e0b; }
   .bar-reserve { background: #10b981; }
   .bar-invest { background: #0ea5e9; }
   .bar-lifestyle { background: #8b5cf6; }
 
-  .check-row { width: 100%; display: flex; align-items: center; gap: .65rem; text-align: left; border: 0; border-top: 1px solid var(--line); border-radius: 0; padding: .65rem 0; background: transparent; }
-  .check-body { flex: 1; min-width: 0; }
-  .prio { width: 9px; height: 9px; border-radius: 99px; background: #10b981; flex-shrink: 0; }
-  .prio.high { background: #ef4444; }
-  .prio.med { background: #f59e0b; }
+  .memory-panel { display: grid; gap: .6rem; }
+  .memory-form { display: flex; gap: .4rem; }
+  .memory-form input { flex: 1; min-width: 0; }
+  .memory-list { list-style: none; margin: 0; padding: 0; display: grid; gap: .35rem; }
+  .memory-list li { display: flex; align-items: center; gap: .45rem; padding: .45rem .6rem; background: var(--soft); border: 1px solid var(--line); border-radius: 10px; font-size: .8rem; }
+  .mem-tag { background: var(--card); border: 1px solid var(--line); border-radius: 6px; padding: .08rem .38rem; font-size: .66rem; font-weight: 750; color: var(--muted); }
+  .mem-text { flex: 1; min-width: 0; }
+  .mem-del { border: 0; background: transparent; color: var(--muted); padding: .1rem .35rem; font-size: 1.05rem; cursor: pointer; }
 
   @media (min-width: 960px) {
-    .cockpit-grid { grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); }
+    .mobile-switch { display: none; }
+    .cockpit-grid { grid-template-columns: minmax(0, 1.35fr) minmax(0, 0.95fr); }
+    .chat-stage { min-height: 620px; }
+    .chat-feed { max-height: 64vh; }
   }
-  @media (max-width: 600px) {
-    .savings-grid, .briefing-metrics { grid-template-columns: 1fr; }
+  @media (max-width: 959px) {
+    .mobile-hidden { display: none; }
+    .chat-stage { min-height: calc(100dvh - 18.5rem); }
+    .chat-feed { max-height: calc(100dvh - 26rem); }
   }
 </style>
