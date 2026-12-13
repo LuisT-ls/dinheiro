@@ -287,7 +287,7 @@
   {/if}
 </section>
 
-<dialog bind:this={dialog} aria-labelledby="credit-title" on:cancel={(e) => { if (busy) e.preventDefault(); }}>
+<dialog bind:this={dialog} class:wide={mode === 'purchase' || mode === 'card' || mode === 'edit_card'} aria-labelledby="credit-title" on:cancel={(e) => { if (busy) e.preventDefault(); }}>
   <form on:submit|preventDefault={save}>
     <h2 id="credit-title">
       {{
@@ -313,36 +313,58 @@
         <small>O lançamento de pagamento será removido do extrato bancário, o saldo da conta voltará ao valor anterior e a fatura reabrirá como pendente.</small>
       {:else if mode === 'link' || mode === 'card' || mode === 'edit_card'}
         {#if mode !== 'link'}
-          <label>Nome do cartão<input maxlength="80" required bind:value={name} /></label>
-          <label>Limite de crédito (R$)<input inputmode="numeric" required placeholder="R$ 0,00" use:currencyInput={{ value: amount, change: (v) => (amount = v), min: .01, max: 999999999.99 }} /></label>
-          <label>Dia do fechamento<input type="number" min="1" max="31" required bind:value={closing} on:input={(event) => { if (mode === 'card') suggestDueDay(event.currentTarget.valueAsNumber); }} /></label>
-          <label>Dia do vencimento<input type="number" min="1" max="31" required bind:value={due} aria-describedby="due-day-hint" /></label>
-          <small id="due-day-hint">Ao alterar o fechamento de um cartão novo, sugerimos sete dias depois.</small>
+          <div class="two-col">
+            <label>Nome do cartão<input maxlength="80" required bind:value={name} /></label>
+            <label>Limite de crédito (R$)<input inputmode="numeric" required placeholder="R$ 0,00" use:currencyInput={{ value: amount, change: (v) => (amount = v), min: .01, max: 999999999.99 }} /></label>
+          </div>
+          <div class="three-col">
+            <label>Dia do fechamento<input type="number" min="1" max="31" required bind:value={closing} on:input={(event) => { if (mode === 'card') suggestDueDay(event.currentTarget.valueAsNumber); }} /></label>
+            <label>Dia do vencimento<input type="number" min="1" max="31" required bind:value={due} aria-describedby="due-day-hint" /></label>
+            <label>
+              Conta bancária
+              <select bind:value={account}>
+                <option value="">Cartão independente</option>
+                {#each (mode === 'edit_card' ? linkOptions : active) as a}
+                  <option value={a.id}>{a.name}{a.archived ? ' · Arquivada' : ''}</option>
+                {/each}
+              </select>
+            </label>
+          </div>
+          <small id="due-day-hint">Ao alterar o fechamento de um cartão novo, sugerimos sete dias depois. A conta vinculada será sugerida no pagamento da fatura.</small>
+        {:else}
+          <label>
+            Conta bancária
+            <select bind:value={account}>
+              <option value="">Cartão independente</option>
+              {#each linkOptions as a}
+                <option value={a.id}>{a.name}{a.archived ? ' · Arquivada' : ''}</option>
+              {/each}
+            </select>
+          </label>
+          <small>A conta vinculada reúne as funções débito e crédito e será sugerida no pagamento da fatura.</small>
         {/if}
-        <label>
-          Conta bancária
-          <select bind:value={account}>
-            <option value="">Cartão independente</option>
-            {#each (mode === 'link' || mode === 'edit_card' ? linkOptions : active) as a}
-              <option value={a.id}>{a.name}{a.archived ? ' · Arquivada' : ''}</option>
-            {/each}
-          </select>
-        </label>
-        <small>A conta vinculada reúne as funções débito e crédito e será sugerida no pagamento da fatura.</small>
       {:else if mode === 'pay' && target && card}
         <small>Informe o pagamento realizado no banco para atualizar sua conta e liberar o limite.</small>
         <p>{card.name} · <b>{money(target.amount)}</b> · vencimento em {dateLabel(target.due)}</p>
-        <label>Conta para débito<select required bind:value={account}>{#each active as a}<option value={a.id}>{a.name}</option>{/each}</select></label>
-        <label>Data do pagamento<input type="date" required min={target.closing} max={today} bind:value={day} /></label>
+        <div class="two-col">
+          <label>Conta para débito<select required bind:value={account}>{#each active as a}<option value={a.id}>{a.name}</option>{/each}</select></label>
+          <label>Data do pagamento<input type="date" required min={target.closing} max={today} bind:value={day} /></label>
+        </div>
       {:else if mode === 'purchase'}
-        <label>Descrição da compra<input maxlength="160" required bind:value={name} /></label>
-        <label>Valor total da compra (R$)<input inputmode="numeric" required placeholder="R$ 0,00" use:currencyInput={{ value: amount, change: (v) => (amount = v), min: .01, max: 999999999.99 }} /></label>
-        <label>Data da compra<input type="date" max={today} required bind:value={day} /></label>
-        <label>Parcelas mensais<input type="number" min="1" max="48" required bind:value={installments} /></label>
-        <label>Tipo de gasto<select bind:value={kind}><option value="variável">Variável</option><option value="fixo">Fixo</option></select></label>
-        <label>Categoria<input list="finance-categories" maxlength="60" bind:value={category} placeholder="Ex. Alimentação" /></label>
-        <label>Escopo<select bind:value={scope}><option value="pessoal">Pessoal</option><option value="profissional">Profissional</option></select></label>
-        <label>Tags (separadas por vírgula)<input maxlength="120" bind:value={tagsInput} placeholder="Ex. viagem, trabalho" /></label>
+        <div class="three-col">
+          <label>Valor total (R$)<input inputmode="numeric" required placeholder="R$ 0,00" use:currencyInput={{ value: amount, change: (v) => (amount = v), min: .01, max: 999999999.99 }} /></label>
+          <label>Data da compra<input type="date" max={today} required bind:value={day} /></label>
+          <label>Parcelas<input type="number" min="1" max="48" required bind:value={installments} /></label>
+        </div>
+        <div class="two-col">
+          <label>Descrição da compra<input maxlength="160" required bind:value={name} /></label>
+          <label>Categoria<input list="finance-categories" maxlength="60" bind:value={category} placeholder="Ex. Alimentação" /></label>
+        </div>
+        <div class="three-col">
+          <label>Tipo de gasto<select bind:value={kind}><option value="variável">Variável</option><option value="fixo">Fixo</option></select></label>
+          <label>Escopo<select bind:value={scope}><option value="pessoal">Pessoal</option><option value="profissional">Profissional</option></select></label>
+          <label>Tags (vírgula)<input maxlength="120" bind:value={tagsInput} placeholder="viagem, trabalho" /></label>
+        </div>
         <label>Observações (opcional)<input maxlength="500" bind:value={notes} /></label>
       {/if}
       {#if error}<p role="alert">{error}</p>{/if}
@@ -392,11 +414,14 @@
   .f-val { font-size: .68rem; }
   .right-col { text-align: right; }
   .muted { color: var(--muted); font-size: .85rem; margin-top: .75rem; }
-  dialog { margin: auto; width: min(94vw, 450px); max-height: 90vh; color: inherit; }
+  dialog { margin: auto; width: min(94vw, 460px); max-height: 92vh; color: inherit; }
+  dialog.wide { width: min(95vw, 700px); }
   dialog:modal { overscroll-behavior: contain; }
   dialog::backdrop { background: #10163088; overflow: hidden; overscroll-behavior: contain; }
-  fieldset, label { display: grid; gap: .4rem; }
-  fieldset { gap: .8rem; margin-top: 1rem; border: 0; padding: 0; }
-  label { font-size: .84rem; font-weight: 650; }
-  @media (max-width: 640px) { .future-bars { grid-template-columns: repeat(4, minmax(0, 1fr)); height: auto; } .f-col { height: 95px; } }
+  fieldset, label { display: grid; gap: .32rem; min-width: 0; }
+  fieldset { gap: .7rem; margin-top: .85rem; border: 0; padding: 0; }
+  label { font-size: .82rem; font-weight: 650; }
+  .two-col { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .7rem; }
+  .three-col { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .7rem; }
+  @media (max-width: 640px) { .future-bars { grid-template-columns: repeat(4, minmax(0, 1fr)); height: auto; } .f-col { height: 95px; } .two-col, .three-col { grid-template-columns: 1fr; } }
 </style>

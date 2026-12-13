@@ -728,7 +728,7 @@
   {/if}
 </section>
 
-<dialog bind:this={dialog} on:cancel={(e) => { if (busy) e.preventDefault(); }} aria-labelledby="planning-title">
+<dialog bind:this={dialog} class:wide={mode === 'plan' || mode === 'goal' || mode === 'rule' || mode === 'import'} on:cancel={(e) => { if (busy) e.preventDefault(); }} aria-labelledby="planning-title">
   <form on:submit|preventDefault={submit}>
     <h2 id="planning-title">
       {mode === 'plan' && twoReceipts
@@ -759,18 +759,24 @@
         <p>Estornar a baixa de <strong>{description}</strong>?</p>
         <small>O lançamento correspondente no extrato (ou compra não paga no cartão) será removido e o agendamento voltará a ficar pendente.</small>
       {:else if mode === 'goal'}
-        <label>Nome da meta<input required maxlength="80" bind:value={goalName} placeholder="Ex. Reserva de emergência, Viagem" /></label>
-        <label>Valor alvo (R$)<input required inputmode="numeric" placeholder="R$ 0,00" use:currencyInput={{ value: goalTarget, change: (v) => (goalTarget = v), min: .01, max: 999999999.99 }} /></label>
-        <label>Valor já acumulado (R$)<input required inputmode="numeric" placeholder="R$ 0,00" use:currencyInput={{ value: goalCurrent, change: (v) => (goalCurrent = v), min: 0, max: 999999999.99 }} /></label>
-        <label>Prazo desejado (opcional)<input type="date" bind:value={goalDeadline} /></label>
-        <label>
-          Conta de reserva vinculada (opcional)
-          <select bind:value={goalAccount}>
-            <option value="">Sem vínculo</option>
-            {#each active as a}<option value={a.id}>{a.name}</option>{/each}
-          </select>
-        </label>
-        <label>Observações (opcional)<input maxlength="300" bind:value={goalNotes} /></label>
+        <div class="two-col">
+          <label>Nome da meta<input required maxlength="80" bind:value={goalName} placeholder="Ex. Reserva de emergência, Viagem" /></label>
+          <label>Prazo desejado (opcional)<input type="date" bind:value={goalDeadline} /></label>
+        </div>
+        <div class="two-col">
+          <label>Valor alvo (R$)<input required inputmode="numeric" placeholder="R$ 0,00" use:currencyInput={{ value: goalTarget, change: (v) => (goalTarget = v), min: .01, max: 999999999.99 }} /></label>
+          <label>Valor já acumulado (R$)<input required inputmode="numeric" placeholder="R$ 0,00" use:currencyInput={{ value: goalCurrent, change: (v) => (goalCurrent = v), min: 0, max: 999999999.99 }} /></label>
+        </div>
+        <div class="two-col">
+          <label>
+            Conta de reserva vinculada (opcional)
+            <select bind:value={goalAccount}>
+              <option value="">Sem vínculo</option>
+              {#each active as a}<option value={a.id}>{a.name}</option>{/each}
+            </select>
+          </label>
+          <label>Observações (opcional)<input maxlength="300" bind:value={goalNotes} /></label>
+        </div>
       {:else if mode === 'contribute' && editingGoal}
         <p>Saldo atual da meta: <b>{money(editingGoal.current)}</b> de {money(editingGoal.target)}</p>
         <label>
@@ -796,26 +802,30 @@
           {/if}
         {/if}
       {:else if mode === 'rule'}
-        <label>Quando a descrição contiver<input required maxlength="80" bind:value={rulePattern} placeholder="Ex. ifood, uber, netflix" /></label>
-        <label>Aplicar categoria<input required list="finance-categories" maxlength="60" bind:value={ruleCategory} placeholder="Ex. Alimentação" /></label>
-        <label>
-          Definir tipo (opcional)
-          <select bind:value={ruleKind}>
-            <option value="">Manter tipo original</option>
-            <option value="variável">Gasto variável</option>
-            <option value="fixo">Gasto fixo</option>
-            <option value="entrada">Entrada</option>
-          </select>
-        </label>
-        <label>
-          Escopo (opcional)
-          <select bind:value={ruleScope}>
-            <option value="">Padrão (Pessoal)</option>
-            <option value="pessoal">Pessoal</option>
-            <option value="profissional">Profissional</option>
-          </select>
-        </label>
-        <label>Tags automáticas (opcional, separadas por vírgula)<input maxlength="120" bind:value={ruleTags} placeholder="Ex. delivery, recorrente" /></label>
+        <div class="two-col">
+          <label>Quando a descrição contiver<input required maxlength="80" bind:value={rulePattern} placeholder="Ex. ifood, uber, netflix" /></label>
+          <label>Aplicar categoria<input required list="finance-categories" maxlength="60" bind:value={ruleCategory} placeholder="Ex. Alimentação" /></label>
+        </div>
+        <div class="three-col">
+          <label>
+            Definir tipo (opcional)
+            <select bind:value={ruleKind}>
+              <option value="">Manter tipo original</option>
+              <option value="variável">Gasto variável</option>
+              <option value="fixo">Gasto fixo</option>
+              <option value="entrada">Entrada</option>
+            </select>
+          </label>
+          <label>
+            Escopo (opcional)
+            <select bind:value={ruleScope}>
+              <option value="">Padrão (Pessoal)</option>
+              <option value="pessoal">Pessoal</option>
+              <option value="profissional">Profissional</option>
+            </select>
+          </label>
+          <label>Tags automáticas<input maxlength="120" bind:value={ruleTags} placeholder="delivery, recorrente" /></label>
+        </div>
       {:else}
         {#if mode === 'plan' && twoReceipts}
           <p>Informe os valores brutos previstos. A estimativa aplica INSS progressivo e IRRF mensal de 2026 ao total do salário e distribui o líquido entre os dois recebimentos.</p>
@@ -831,53 +841,66 @@
           {/if}
         {/if}
         {#if mode === 'plan'}
-          <label>Descrição<input required maxlength="160" bind:value={description} /></label>
-          {#if !twoReceipts}
-            <label>
-              Tipo
-              <select bind:value={kind} on:change={(e) => { if (e.currentTarget.value === 'entrada') method = 'debit'; }}>
-                <option value="fixo">Pagamento fixo</option>
-                <option value="variável">Pagamento variável</option>
-                <option value="entrada">Recebimento</option>
-              </select>
-            </label>
-          {/if}
-          <label>{twoReceipts ? 'Primeira data prevista' : kind === 'entrada' ? 'Data prevista' : 'Vencimento'}<input type="date" required bind:value={day} /></label>
+          <div class="two-col">
+            <label>Descrição<input required maxlength="160" bind:value={description} /></label>
+            {#if !twoReceipts}
+              <label>
+                Tipo
+                <select bind:value={kind} on:change={(e) => { if (e.currentTarget.value === 'entrada') method = 'debit'; }}>
+                  <option value="fixo">Pagamento fixo</option>
+                  <option value="variável">Pagamento variável</option>
+                  <option value="entrada">Recebimento</option>
+                </select>
+              </label>
+            {:else}
+              <label>Repetir por quantos meses<input type="number" min="1" max="120" step="1" required bind:value={months} /></label>
+            {/if}
+          </div>
+          <div class="two-col">
+            <label>{twoReceipts ? 'Primeira data prevista' : kind === 'entrada' ? 'Data prevista' : 'Vencimento'}<input type="date" required bind:value={day} /></label>
+            {#if !twoReceipts}
+              {#if key}
+                <label>
+                  Aplicar alteração
+                  <select bind:value={following}>
+                    <option value={false}>Somente esta parcela</option>
+                    <option value={true}>Esta e as próximas pendentes</option>
+                  </select>
+                </label>
+              {:else}
+                <label>{kind === 'entrada' ? 'Repetir por quantos meses' : 'Parcelas mensais'}<input type="number" min="1" max="120" step="1" required bind:value={months} /></label>
+              {/if}
+            {:else}
+              <label>Segunda data prevista<input type="date" required bind:value={secondDay} /></label>
+            {/if}
+          </div>
           {#if kind === 'entrada'}
-            <label class="choice"><input type="checkbox" bind:checked={estimated} /> Data aproximada</label>
-            <small>O saldo será atualizado ao confirmar o recebimento com a data e o valor reais.</small>
-          {/if}
-          {#if key}
-            <label>
-              Aplicar alteração
-              <select bind:value={following}>
-                <option value={false}>Somente esta parcela</option>
-                <option value={true}>Esta e as próximas pendentes</option>
-              </select>
-            </label>
-          {:else}
-            <label>{kind === 'entrada' ? 'Repetir por quantos meses' : 'Quantidade de parcelas mensais'}<input type="number" min="1" max="120" step="1" required bind:value={months} /></label>
+            <label class="choice"><input type="checkbox" bind:checked={estimated} /> Data aproximada (o saldo atualiza ao confirmar o recebimento real)</label>
           {/if}
         {/if}
         {#if mode === 'plan' || mode === 'budget'}
-          <label>Categoria<input list="finance-categories" required={mode === 'budget'} maxlength="60" bind:value={category} placeholder="Ex. Moradia" /></label>
-          <label>
-            {mode === 'budget' ? 'Limite' : twoReceipts ? 'Valor previsto do primeiro recebimento' : kind === 'entrada' ? 'Valor previsto do recebimento' : 'Valor por parcela'} (R$)
-            <input required type="text" inputmode="numeric" placeholder="R$ 0,00" use:currencyInput={{ value: amount, change: (v) => (amount = v), min: .01, max: 999999999.99 }} />
-          </label>
-          {#if twoReceipts && calculateNet}<small>Líquido previsto no primeiro recebimento: {money(salaryAmounts[0])}</small>{/if}
+          <div class="two-col">
+            <label>Categoria<input list="finance-categories" required={mode === 'budget'} maxlength="60" bind:value={category} placeholder="Ex. Moradia" /></label>
+            <label>
+              {mode === 'budget' ? 'Limite' : twoReceipts ? 'Valor bruto 1º recebimento' : kind === 'entrada' ? 'Valor previsto' : 'Valor por parcela'} (R$)
+              <input required type="text" inputmode="numeric" placeholder="R$ 0,00" use:currencyInput={{ value: amount, change: (v) => (amount = v), min: .01, max: 999999999.99 }} />
+            </label>
+          </div>
+          {#if mode === 'plan' && twoReceipts && kind === 'entrada' && !key}
+            <div class="two-col">
+              <label>Valor bruto 2º recebimento (R$)<input required inputmode="numeric" placeholder="R$ 0,00" use:currencyInput={{ value: secondAmount, change: (v) => (secondAmount = v), min: .01, max: 999999999.99 }} /></label>
+              {#if calculateNet}<small style="align-self:end">Líquidos previstos: 1º {money(salaryAmounts[0])} · 2º {money(salaryAmounts[1])}</small>{/if}
+            </div>
+          {/if}
           {#if mode === 'budget'}
             <label class="choice"><input type="checkbox" bind:checked={budgetRollover} /> Ativar Rollover (acumular sobra ou déficit do mês anterior)</label>
           {/if}
         {/if}
         {#if mode === 'plan' && !twoReceipts}
-          <label>Escopo<select bind:value={scope}><option value="pessoal">Pessoal</option><option value="profissional">Profissional</option></select></label>
-          <label>Tags (opcional)<input maxlength="120" bind:value={tagsInput} placeholder="Ex. casa, fixo" /></label>
-        {/if}
-        {#if mode === 'plan' && twoReceipts && kind === 'entrada' && !key}
-          <label>Segunda data prevista<input type="date" required bind:value={secondDay} /></label>
-          <label>Valor bruto do segundo recebimento (R$)<input required inputmode="numeric" placeholder="R$ 0,00" use:currencyInput={{ value: secondAmount, change: (v) => (secondAmount = v), min: .01, max: 999999999.99 }} /></label>
-          {#if calculateNet}<small>Líquido previsto: {money(salaryAmounts[1])}</small>{/if}
+          <div class="two-col">
+            <label>Escopo<select bind:value={scope}><option value="pessoal">Pessoal</option><option value="profissional">Profissional</option></select></label>
+            <label>Tags (opcional)<input maxlength="120" bind:value={tagsInput} placeholder="Ex. casa, fixo" /></label>
+          </div>
         {/if}
         {#if mode === 'settle'}
           <label>
@@ -978,7 +1001,7 @@
   .limit-info { flex: 1; min-width: min(100%, 220px); }
   .limit-head { justify-content: flex-start; gap: .5rem; }
   .pill { font-size: .72rem; font-weight: 700; padding: .1rem .5rem; border-radius: 99px; background: var(--soft); color: var(--muted); }
-  .pill-warn { background: #fef3c7; color: #92400e; }
+  .pill-warn { background: var(--finance-warn-soft); color: var(--finance-warn); }
   .pill-over { background: var(--finance-expense-soft); color: var(--finance-expense); }
   .pill-done { background: var(--finance-income-soft); color: var(--finance-income); }
   progress { width: 100%; height: 6px; margin-top: .35rem; accent-color: #4940bb; }
@@ -995,13 +1018,17 @@
   .preview-edit { display: flex; gap: .4rem; flex-wrap: wrap; padding-left: 1.5rem; }
   .preview-edit input { flex: 1; min-width: 120px; padding: .32rem .55rem; font-size: .8rem; }
   .preview-edit select { padding: .32rem 2rem .32rem .55rem; font-size: .8rem; }
-  dialog { width: min(95vw, 560px); max-height: 90vh; margin: auto; color: inherit; }
+  dialog { width: min(95vw, 520px); max-height: 92vh; margin: auto; color: inherit; }
+  dialog.wide { width: min(95vw, 720px); }
   dialog:modal { overscroll-behavior: contain; }
   dialog::backdrop { background: #10163088; overflow: hidden; overscroll-behavior: contain; }
-  fieldset, label { display: grid; gap: .4rem; }
-  fieldset { margin-top: 1rem; gap: .85rem; border: 0; padding: 0; }
-  label { font-size: .86rem; font-weight: 650; }
+  fieldset, label:not(.choice) { display: grid; gap: .32rem; min-width: 0; }
+  fieldset { margin-top: .85rem; gap: .68rem; border: 0; padding: 0; }
+  label { font-size: .82rem; font-weight: 650; }
+  .two-col { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .7rem; }
+  .three-col { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .7rem; }
   .choice { display: flex; align-items: flex-start; gap: .5rem; font-weight: 500; }
-  .tax-preview { display: grid; grid-template-columns: 1fr 1fr; gap: .75rem; padding: 1rem; border-radius: 12px; background: var(--soft, #f5f6fa); }
+  .tax-preview { display: grid; grid-template-columns: repeat(4, 1fr); gap: .75rem; padding: .85rem; border-radius: 12px; background: var(--soft, #f5f6fa); }
   .tax-note { font-size: .78rem; color: var(--muted, #56647c); }
+  @media (max-width: 640px) { .two-col, .three-col, .tax-preview { grid-template-columns: 1fr; } }
 </style>

@@ -1442,22 +1442,40 @@
   </div>
 </div>
 
-<dialog bind:this={dialog} aria-labelledby="dialog-title" on:cancel={(event) => { if (busy) event.preventDefault(); }}>
+<dialog bind:this={dialog} class:wide={form === 'entry' || form === 'transfer' || form === 'account' || form === 'edit'} aria-labelledby="dialog-title" on:cancel={(event) => { if (busy) event.preventDefault(); }}>
   <form on:submit|preventDefault={save}>
-    <h2 id="dialog-title">
-      {form === 'delete_entry'
-        ? 'Excluir lançamento'
-        : editing
-          ? 'Editar lançamento'
-          : {
-              account: 'Nova conta',
-              entry: 'Novo lançamento',
-              transfer: 'Transferir entre contas',
-              edit: 'Editar conta',
-              clear: 'Limpar extrato',
-              delete: 'Excluir conta',
-            }[form]}
-    </h2>
+    <div class="dialog-head">
+      <h2 id="dialog-title">
+        {form === 'delete_entry'
+          ? 'Excluir lançamento'
+          : editing
+            ? 'Editar lançamento'
+            : {
+                account: 'Nova conta',
+                entry: 'Novo lançamento',
+                transfer: 'Transferir entre contas',
+                edit: 'Editar conta',
+                clear: 'Limpar extrato',
+                delete: 'Excluir conta',
+              }[form]}
+      </h2>
+      {#if form === 'entry'}
+        <div class="kind-pills" role="group" aria-label="Tipo do lançamento">
+          {#each Object.entries(labels).filter(([key]) => key !== 'transferência' && !(editing && (editing.kind === 'fixo' || editing.kind === 'variável') && key === 'entrada')) as [key, label]}
+            <button
+              type="button"
+              class="kind-pill"
+              class:is-income={key === 'entrada'}
+              class:is-expense={key !== 'entrada'}
+              aria-pressed={kind === key}
+              on:click={() => { kind = key as LedgerEntry['kind']; if (key === 'entrada') paymentMethod = 'debit'; }}
+            >
+              {key === 'entrada' ? '↙ ' : key === 'fixo' ? '◷ ' : '↗ '}{label}
+            </button>
+          {/each}
+        </div>
+      {/if}
+    </div>
     <fieldset disabled={busy}>
       {#if form === 'delete_entry' && deletingEntry}
         <p>Excluir <strong>{deletingEntry.description}</strong> ({money(deletingEntry.originalAmount ?? deletingEntry.amount)})?</p>
@@ -1473,7 +1491,10 @@
         {#if form === 'delete' && cards.some((c) => c.account === selected?.id)}<p>Os cartões vinculados passarão a ser independentes e manterão as compras e faturas.</p>{/if}
         <p>Esta ação é permanente.</p>
       {:else if form === 'account' || form === 'edit'}
-        <label>Nome da conta<input required maxlength="80" bind:value={name} placeholder="Ex. Nubank, Reserva, Carteira" /></label>
+        <div class="two-col">
+          <label>Nome da conta<input required maxlength="80" bind:value={name} placeholder="Ex. Nubank, Reserva, Carteira" /></label>
+          <label>Saldo inicial ({accountCurrency})<input required type="text" inputmode="decimal" placeholder="0,00" use:currencyInput={{ value: opening, change: (v) => (opening = v), min: -999999999.99, max: 999999999.99 }} /></label>
+        </div>
         <div class="two-col">
           <label>
             Tipo da conta
@@ -1493,147 +1514,155 @@
           </label>
         </div>
         <small>Contas do tipo Reserva ou Investimentos entram no Patrimônio Líquido sem inflar o "saldo livre para gastar".</small>
-        <label>Saldo inicial (R$)<input required type="text" inputmode="decimal" placeholder="R$ 0,00" use:currencyInput={{ value: opening, change: (v) => (opening = v), min: -999999999.99, max: 999999999.99 }} /></label>
-      {:else}
-        {#if form === 'entry'}
-          <label>
-            Tipo
-            <select bind:value={kind}>
-              {#each Object.entries(labels).filter(([key]) => key !== 'transferência' && !(editing && (editing.kind === 'fixo' || editing.kind === 'variável') && key === 'entrada')) as [key, label]}
-                <option value={key}>{label}</option>
-              {/each}
-            </select>
-          </label>
-        {/if}
-        {#if form === 'entry' && kind !== 'entrada'}
-          <label>
-            Forma de pagamento
-            <select bind:value={paymentMethod}>
-              <option value="debit">Conta corrente · débito / Pix</option>
-              <option value="credit">Crédito · fatura do cartão</option>
-            </select>
-          </label>
-        {/if}
-        {#if form === 'entry' && kind !== 'entrada' && paymentMethod === 'credit'}
-          <label>
-            Cartão de crédito
-            <select required bind:value={expenseCard}>
-              <option disabled value="">Selecione um cartão</option>
-              {#each cards as c}<option value={c.id}>{c.name}</option>{/each}
-            </select>
-          </label>
-          {#if !cards.length}<small>Cadastre um cartão na seção Cartões.</small>{/if}
-          <label>Parcelas mensais<input type="number" required min="1" max="48" bind:value={expenseInstallments} /></label>
-        {:else}
-          <label>
-            {form === 'transfer' ? 'Conta de origem' : 'Conta'}
-            <select bind:value={account}>{#each eligible as a}<option value={a.id}>{a.name}</option>{/each}</select>
-          </label>
-        {/if}
-        {#if form === 'transfer'}
-          <label>
-            Conta de destino
-            <select bind:value={destination}>{#each eligible.filter((a) => a.id !== account) as a}<option value={a.id}>{a.name}</option>{/each}</select>
-          </label>
-        {/if}
-        {#if editing && ((editing.kind === 'fixo' || editing.kind === 'variável') || editing.card)}
-          <small>A alteração recalcula o débito na conta e as parcelas do cartão.</small>
-        {/if}
-        {#if form !== 'transfer'}
-          <label>Categoria<input maxlength="60" list="finance-categories" bind:value={category} placeholder="Ex. Alimentação" /></label>
-        {/if}
+      {:else if form === 'transfer'}
         <div class="two-col">
-          <label>Valor ({entryCurrency})<input required type="text" inputmode="numeric" placeholder="0,00" use:currencyInput={{ value: amount, change: (v) => (amount = v), min: .01, max: 999999999.99 }} /></label>
-          {#if form !== 'transfer'}
-            <label>
-              Moeda
-              <select bind:value={entryCurrency}>
-                <option value="BRL">BRL (R$)</option>
-                <option value="USD">USD ($ · R$ {fxRates.USD.toFixed(2)})</option>
-                <option value="EUR">EUR (€ · R$ {fxRates.EUR.toFixed(2)})</option>
-              </select>
-            </label>
-          {/if}
+          <label>Conta de origem<select bind:value={account}>{#each eligible as a}<option value={a.id}>{a.name}</option>{/each}</select></label>
+          <label>Conta de destino<select bind:value={destination}>{#each eligible.filter((a) => a.id !== account) as a}<option value={a.id}>{a.name}</option>{/each}</select></label>
+        </div>
+        <div class="three-col">
+          <label>Valor (R$)<input required type="text" inputmode="numeric" placeholder="R$ 0,00" use:currencyInput={{ value: amount, change: (v) => (amount = v), min: .01, max: 999999999.99 }} /></label>
+          <label>Data<input type="date" required bind:value={day} /></label>
+          <label>Descrição (opcional)<input maxlength="160" bind:value={description} placeholder="Ex. Aporte reserva" /></label>
+        </div>
+        {#if amount && amount > 0}
+          <div class="preview preview-row">
+            <b>Saldos após a transferência:</b>
+            <span>{names.get(account)} · <b>{money((balances.get(account) ?? 0) - Math.round(amount * 100))}</b></span>
+            <span>{names.get(destination)} · <b>{money((balances.get(destination) ?? 0) + Math.round(amount * 100))}</b></span>
+          </div>
+        {/if}
+      {:else}
+        <!-- Horizontal UX layout for Novo / Editar lançamento -->
+        <div class="three-col">
+          <label>
+            Valor ({entryCurrency})
+            <input required type="text" inputmode="numeric" placeholder="0,00" use:currencyInput={{ value: amount, change: (v) => (amount = v), min: .01, max: 999999999.99 }} />
+          </label>
+          <label>
+            Moeda
+            <select bind:value={entryCurrency}>
+              <option value="BRL">BRL (R$)</option>
+              <option value="USD">USD ($ · R$ {fxRates.USD.toFixed(2)})</option>
+              <option value="EUR">EUR (€ · R$ {fxRates.EUR.toFixed(2)})</option>
+            </select>
+          </label>
+          <label>Data<input type="date" max={paymentMethod === 'credit' ? today : undefined} required bind:value={day} /></label>
         </div>
         {#if entryCurrency !== 'BRL' && amount && amount > 0}
           <small>Conversão estimada: <b>{money(Math.round(amount * 100 * fxRates[entryCurrency]))}</b></small>
         {/if}
-        <label>Data<input type="date" max={paymentMethod === 'credit' ? today : undefined} required bind:value={day} /></label>
-        <label>Descrição {form === 'transfer' ? '(opcional)' : ''}<input required={form !== 'transfer'} maxlength="160" bind:value={description} /></label>
-        {#if form !== 'transfer'}
-          <label>Estabelecimento / Favorecido (opcional)<input maxlength="80" bind:value={merchant} placeholder="Ex. iFood, Mercado Extra, Dr. Silva" /></label>
-          <div class="two-col">
+
+        {#if kind !== 'entrada'}
+          <div class={paymentMethod === 'credit' ? 'three-col' : 'two-col'}>
             <label>
-              Escopo
-              <select bind:value={scope}>
-                <option value="pessoal">Pessoal</option>
-                <option value="profissional">Profissional</option>
+              Forma de pagamento
+              <select bind:value={paymentMethod}>
+                <option value="debit">Conta corrente · débito / Pix</option>
+                <option value="credit">Crédito · fatura do cartão</option>
               </select>
             </label>
-            <label>Tags (vírgula)<input maxlength="120" bind:value={tagsInput} placeholder="viagem, trabalho" /></label>
+            {#if paymentMethod === 'credit'}
+              <label>
+                Cartão de crédito
+                <select required bind:value={expenseCard}>
+                  <option disabled value="">Selecione um cartão</option>
+                  {#each cards as c}<option value={c.id}>{c.name}</option>{/each}
+                </select>
+              </label>
+              <label>Parcelas<input type="number" required min="1" max="48" bind:value={expenseInstallments} /></label>
+            {:else}
+              <label>Conta<select bind:value={account}>{#each eligible as a}<option value={a.id}>{a.name}</option>{/each}</select></label>
+            {/if}
           </div>
-          <label>Observações (opcional)<input maxlength="500" bind:value={notes} placeholder="Anotação, nº nota, cliente…" /></label>
-
-          {#if kind !== 'entrada'}
-            <details class="advanced-box">
-              <summary>Opções avançadas · Divisão de categorias, Reembolso e IRPF</summary>
-              <div class="advanced-body">
-                <label class="choice">
-                  <input type="checkbox" bind:checked={useSplits} on:change={() => { if (useSplits && !splitRows.length) addSplitRow(); }} />
-                  Dividir em múltiplas categorias (Split)
-                </label>
-                {#if useSplits}
-                  <div class="splits-editor">
-                    {#each splitRows as sr, idx}
-                      <div class="split-line">
-                        <input list="finance-categories" placeholder="Categoria" bind:value={sr.category} />
-                        <input type="text" inputmode="numeric" placeholder="R$ 0,00" use:currencyInput={{ value: sr.amount, change: (v) => (sr.amount = v), min: .01, max: 999999999.99 }} />
-                        <button type="button" class="mini danger-ghost" on:click={() => removeSplitRow(idx)}>✕</button>
-                      </div>
-                    {/each}
-                    <div class="split-foot">
-                      <button type="button" class="mini" on:click={addSplitRow}>＋ Categoria</button>
-                      <small data-flow={splitRemainingCents === 0 ? 'income' : 'expense'}>
-                        {splitRemainingCents === 0 ? 'Soma exata ✓' : `Diferença: ${money(splitRemainingCents)}`}
-                      </small>
-                    </div>
-                  </div>
-                {/if}
-
-                <div class="two-col">
-                  <label>Valor reembolsável por terceiros (R$)<input type="text" inputmode="numeric" placeholder="R$ 0,00" use:currencyInput={{ value: reimbursableAmount, change: (v) => (reimbursableAmount = v), min: 0, max: 999999999.99 }} /></label>
-                  <label>Quem vai reembolsar<input maxlength="80" bind:value={reimbursedBy} placeholder="Ex. Amigo, Empresa" /></label>
-                </div>
-                {#if reimbursableAmount && reimbursableAmount > 0}
-                  <label class="choice"><input type="checkbox" bind:checked={reimbursed} /> Reembolso já recebido</label>
-                {/if}
-
-                <label class="choice"><input type="checkbox" bind:checked={taxDeductible} /> Dedutível no IRPF Brasil</label>
-                {#if taxDeductible}
-                  <div class="two-col">
-                    <label>
-                      Ficha IRPF
-                      <select bind:value={taxCategory}>
-                        {#each Object.entries(taxCategoryLabels) as [tk, tl]}<option value={tk}>{tl}</option>{/each}
-                      </select>
-                    </label>
-                    <label>CPF / CNPJ do prestador<input maxlength="32" bind:value={providerDoc} placeholder="00.000.000/0001-00" /></label>
-                  </div>
-                {/if}
-              </div>
-            </details>
-          {/if}
+          {#if paymentMethod === 'credit' && !cards.length}<small>Cadastre um cartão na seção Cartões.</small>{/if}
+        {:else}
+          <div class="two-col">
+            <label>Conta<select bind:value={account}>{#each eligible as a}<option value={a.id}>{a.name}</option>{/each}</select></label>
+            <label>Categoria<input maxlength="60" list="finance-categories" bind:value={category} placeholder="Ex. Salário, Serviços" /></label>
+          </div>
         {/if}
-        {#if form === 'transfer' && amount && amount > 0}
-          <div class="preview">
-            <b>Saldos após a transferência</b>
-            <small>{names.get(account)} · {money((balances.get(account) ?? 0) - Math.round(amount * 100))}</small>
-            <small>{names.get(destination)} · {money((balances.get(destination) ?? 0) + Math.round(amount * 100))}</small>
-          </div>
+
+        <div class={kind !== 'entrada' ? 'two-col-wide' : 'two-col'}>
+          <label>Descrição<input required maxlength="160" bind:value={description} placeholder={kind === 'entrada' ? 'Ex. Salário, Freela cliente' : 'Ex. Supermercado, Aluguel'} /></label>
+          {#if kind !== 'entrada'}
+            <label>Categoria<input maxlength="60" list="finance-categories" bind:value={category} placeholder="Ex. Alimentação" /></label>
+          {:else}
+            <label>Pagador / Origem (opcional)<input maxlength="80" bind:value={merchant} placeholder="Ex. Empresa, Cliente" /></label>
+          {/if}
+        </div>
+
+        <div class={kind !== 'entrada' ? 'three-col' : 'two-col'}>
+          {#if kind !== 'entrada'}
+            <label>Estabelecimento (opcional)<input maxlength="80" bind:value={merchant} placeholder="Ex. iFood, Mercado" /></label>
+          {/if}
+          <label>
+            Escopo
+            <select bind:value={scope}>
+              <option value="pessoal">Pessoal</option>
+              <option value="profissional">Profissional</option>
+            </select>
+          </label>
+          <label>Tags (vírgula)<input maxlength="120" bind:value={tagsInput} placeholder="viagem, trabalho" /></label>
+        </div>
+
+        <label>Observações (opcional)<input maxlength="500" bind:value={notes} placeholder="Anotação, nº nota, cliente…" /></label>
+
+        {#if editing && ((editing.kind === 'fixo' || editing.kind === 'variável') || editing.card)}
+          <small>A alteração recalcula o débito na conta e as parcelas do cartão.</small>
+        {/if}
+
+        {#if kind !== 'entrada'}
+          <details class="advanced-box">
+            <summary>Opções avançadas · Divisão de categorias (Split), Reembolso e IRPF</summary>
+            <div class="advanced-body">
+              <label class="choice">
+                <input type="checkbox" bind:checked={useSplits} on:change={() => { if (useSplits && !splitRows.length) addSplitRow(); }} />
+                Dividir em múltiplas categorias (Split)
+              </label>
+              {#if useSplits}
+                <div class="splits-editor">
+                  {#each splitRows as sr, idx}
+                    <div class="split-line">
+                      <input list="finance-categories" placeholder="Categoria" bind:value={sr.category} />
+                      <input type="text" inputmode="numeric" placeholder="R$ 0,00" use:currencyInput={{ value: sr.amount, change: (v) => (sr.amount = v), min: .01, max: 999999999.99 }} />
+                      <button type="button" class="mini danger-ghost" on:click={() => removeSplitRow(idx)}>✕</button>
+                    </div>
+                  {/each}
+                  <div class="split-foot">
+                    <button type="button" class="mini" on:click={addSplitRow}>＋ Categoria</button>
+                    <small data-flow={splitRemainingCents === 0 ? 'income' : 'expense'}>
+                      {splitRemainingCents === 0 ? 'Soma exata ✓' : `Diferença: ${money(splitRemainingCents)}`}
+                    </small>
+                  </div>
+                </div>
+              {/if}
+
+              <div class="two-col">
+                <label>Valor reembolsável por terceiros (R$)<input type="text" inputmode="numeric" placeholder="R$ 0,00" use:currencyInput={{ value: reimbursableAmount, change: (v) => (reimbursableAmount = v), min: 0, max: 999999999.99 }} /></label>
+                <label>Quem vai reembolsar<input maxlength="80" bind:value={reimbursedBy} placeholder="Ex. Amigo, Empresa" /></label>
+              </div>
+              {#if reimbursableAmount && reimbursableAmount > 0}
+                <label class="choice"><input type="checkbox" bind:checked={reimbursed} /> Reembolso já recebido</label>
+              {/if}
+
+              <label class="choice"><input type="checkbox" bind:checked={taxDeductible} /> Dedutível no IRPF Brasil</label>
+              {#if taxDeductible}
+                <div class="two-col">
+                  <label>
+                    Ficha IRPF
+                    <select bind:value={taxCategory}>
+                      {#each Object.entries(taxCategoryLabels) as [tk, tl]}<option value={tk}>{tl}</option>{/each}
+                    </select>
+                  </label>
+                  <label>CPF / CNPJ do prestador<input maxlength="32" bind:value={providerDoc} placeholder="00.000.000/0001-00" /></label>
+                </div>
+              {/if}
+            </div>
+          </details>
         {/if}
       {/if}
       {#if formError}<p role="alert">{formError}</p>{/if}
-      <div class="actions">
+      <div class="actions dialog-footer">
         {#if editing && form !== 'delete_entry'}
           <button type="button" class="danger-ghost" on:click={() => openForm('delete_entry', undefined, editing)}>🗑 Excluir</button>
         {/if}
@@ -1661,7 +1690,7 @@
 
 <style>
   .alert-count { display: inline-grid; place-items: center; min-width: 1.35rem; padding: .1rem .35rem; margin-left: .4rem; border-radius: 99px; font-size: .72rem; background: var(--finance-expense-soft); color: var(--finance-expense); }
-  .alert-count.warn { background: #fef3c7; color: #92400e; }
+  .alert-count.warn { background: var(--finance-warn-soft); color: var(--finance-warn); }
   .invoice-alerts { border: 1px solid var(--line); border-left: 4px solid var(--finance-expense-chart); background: var(--card); border-radius: 14px; padding: 1.2rem; margin-bottom: 1.25rem; }
   .invoice-alerts h2 { font-size: 1rem; }
   .invoice-alerts > p { font-size: .85rem; color: var(--muted); margin: .3rem 0 .8rem; }
@@ -1699,7 +1728,7 @@
   .bridge-link { font-size: .85rem; font-weight: 700; color: #4940bb; text-decoration: none; }
 
   .budget-alerts { display: flex; gap: .6rem; flex-wrap: wrap; margin-bottom: 1rem; }
-  .budget-pill { display: flex; align-items: center; gap: .75rem; background: #fef3c7; color: #92400e; border-color: #fcd34d; font-size: .8rem; }
+  .budget-pill { display: flex; align-items: center; gap: .75rem; background: var(--finance-warn-soft); color: var(--finance-warn); border-color: var(--finance-warn); font-size: .8rem; }
   .budget-pill.over { background: var(--finance-expense-soft); color: var(--finance-expense); border-color: var(--finance-expense); }
 
   .basis-bar { display: flex; align-items: center; justify-content: flex-end; gap: .6rem; margin-bottom: .5rem; flex-wrap: wrap; }
@@ -1759,7 +1788,16 @@
   .mini { padding: .3rem .55rem; font-size: .76rem; }
   .danger-ghost { color: var(--finance-expense); }
 
-  .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: .75rem; }
+  .two-col { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .7rem; }
+  .two-col-wide { display: grid; grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr); gap: .7rem; }
+  .three-col { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .7rem; }
+  .dialog-head { display: flex; align-items: center; justify-content: space-between; gap: .75rem; flex-wrap: wrap; }
+  .kind-pills { display: inline-flex; gap: .3rem; background: var(--soft); padding: .22rem; border-radius: 10px; border: 1px solid var(--line); }
+  .kind-pill { border: 0; background: transparent; padding: .35rem .7rem; font-size: .78rem; border-radius: 7px; color: var(--muted); }
+  .kind-pill[aria-pressed=true].is-income { background: var(--finance-income-soft); color: var(--finance-income); }
+  .kind-pill[aria-pressed=true].is-expense { background: var(--finance-expense-soft); color: var(--finance-expense); }
+  .preview-row { display: flex; align-items: center; justify-content: space-between; gap: .75rem; flex-wrap: wrap; }
+  .dialog-footer { padding-top: .7rem; border-top: 1px solid var(--line); margin-top: .2rem; }
   .actions-right { display: flex; gap: .6rem; margin-left: auto; }
 
   :global(html.dark) .finance-app { --card: #172032; --line: #354158; --soft: #202b40; --muted: #b6c3d9; }
@@ -1809,12 +1847,13 @@
   .empty, .preview { background: var(--soft, #f5f6fa); padding: 1rem; border-radius: 10px; font-size: .88rem; }
   .empty button { margin-left: .5rem; }
   .row { border-top: 1px solid var(--line, #e3e6ee); padding: .8rem .35rem; overflow-wrap: anywhere; }
-  dialog { width: min(94vw, 480px); max-height: 90vh; margin: auto; color: inherit; }
+  dialog { width: min(94vw, 480px); max-height: 92vh; margin: auto; color: inherit; }
+  dialog.wide { width: min(95vw, 760px); }
   dialog:modal { overscroll-behavior: contain; }
   dialog::backdrop { background: #10163088; overflow: hidden; overscroll-behavior: contain; }
-  fieldset, label:not(.ocr-btn):not(.choice):not(.sr-only) { display: grid; gap: .4rem; }
-  fieldset { gap: .85rem; margin-top: 1rem; border: 0; padding: 0; }
-  label { font-size: .84rem; font-weight: 650; }
+  fieldset, label:not(.ocr-btn):not(.choice):not(.sr-only) { display: grid; gap: .32rem; min-width: 0; }
+  fieldset { gap: .68rem; margin-top: .85rem; border: 0; padding: 0; }
+  label { font-size: .82rem; font-weight: 650; }
   :global(html.dark) .over { color: #b9b8ed; }
   @media (min-width: 900px) {
     .analysis-grid { grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); }
@@ -1824,7 +1863,7 @@
     .quick-actions { grid-template-columns: 1fr 1fr; }
     .donut-layout { grid-template-columns: 1fr; justify-items: center; }
     .cat-list { width: 100%; }
-    .two-col { grid-template-columns: 1fr; }
+    .two-col, .two-col-wide, .three-col { grid-template-columns: 1fr; }
     .page-heading .actions { width: 100%; }
     .section-nav { margin-inline: -1rem; padding-inline: .5rem; }
     .section-nav button { padding: .85rem .65rem; }

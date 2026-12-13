@@ -415,21 +415,53 @@ html.dark {
 }
 
 :root {
+  --card: #ffffff;
+  --line: #e0e5ed;
+  --soft: #f6f7fb;
+  --muted: #5e6b80;
   --finance-income: #1d4ed8;
   --finance-income-soft: #eff6ff;
   --finance-expense: #b91c1c;
   --finance-expense-soft: #fef2f2;
   --finance-income-chart: #2563eb;
   --finance-expense-chart: #dc2626;
+  --finance-warn: #92400e;
+  --finance-warn-soft: #fef3c7;
 }
 
 html.dark {
+  color: #f1f5f9;
+  --card: #172032;
+  --line: #354158;
+  --soft: #202b40;
+  --muted: #b6c3d9;
   --finance-income: #93c5fd;
   --finance-income-soft: #162b49;
   --finance-expense: #fca5a5;
   --finance-expense-soft: #3b202c;
   --finance-income-chart: #60a5fa;
   --finance-expense-chart: #f87171;
+  --finance-warn: #fcd34d;
+  --finance-warn-soft: rgba(146, 64, 14, 0.35);
+}
+
+html.dark dialog {
+  background-color: var(--card);
+  border-color: var(--line);
+  color: #f1f5f9;
+}
+
+html.dark dialog input,
+html.dark dialog select,
+html.dark dialog textarea {
+  background-color: #0f172a;
+  border-color: var(--line);
+  color: #f1f5f9;
+}
+
+html.dark dialog input::placeholder,
+html.dark dialog textarea::placeholder {
+  color: #8294b0;
 }
 
 [data-flow="income"] { color: var(--finance-income); }

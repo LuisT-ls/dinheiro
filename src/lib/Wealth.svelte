@@ -788,11 +788,11 @@
   .setup-steps { margin-top: .75rem; font-size: .84rem; color: var(--muted); display: grid; gap: .4rem; }
   .setup-steps ol { padding-left: 1.25rem; display: grid; gap: .25rem; }
   .empty { color: var(--muted); font-size: .86rem; margin-top: .85rem; }
-  dialog { width: min(95vw, 520px); max-height: 90vh; margin: auto; color: inherit; }
+  dialog { width: min(95vw, 680px); max-height: 92vh; margin: auto; color: inherit; }
   dialog:modal { overscroll-behavior: contain; }
   dialog::backdrop { background: #10163088; overflow: hidden; overscroll-behavior: contain; }
-  fieldset, label { display: grid; gap: .38rem; }
-  fieldset { gap: .8rem; margin-top: 1rem; border: 0; padding: 0; }
+  fieldset, label:not(.choice) { display: grid; gap: .32rem; min-width: 0; }
+  fieldset { gap: .68rem; margin-top: .85rem; border: 0; padding: 0; }
   .choice { display: flex; align-items: center; gap: .5rem; font-weight: 500; }
 </style>
 
