@@ -62,6 +62,19 @@
   let input = '', sending = false, applyingId = '', loadingChat = true;
   let messages: ChatMessage[] = [];
   let feedEl: HTMLDivElement;
+  let composerEl: HTMLTextAreaElement;
+
+  function autoResizeComposer() {
+    if (!composerEl) return;
+    composerEl.style.height = 'auto';
+    const nextH = Math.min(176, Math.max(44, composerEl.scrollHeight));
+    composerEl.style.height = `${nextH}px`;
+    composerEl.style.overflowY = composerEl.scrollHeight > 176 ? 'auto' : 'hidden';
+  }
+
+  $: if (composerEl && input !== undefined) {
+    void tick().then(autoResizeComposer);
+  }
 
   // Voice input (PT-BR Web Speech API)
   let voiceSupported = false;
@@ -431,7 +444,7 @@
       </button>
       <button type="button" class="live-pill" on:click={() => (mobileView = 'plan')}>
         <small>Saúde</small>
-        <b>{plan.health.score}/100 · {plan.health.grade}</b>
+        <b>{plan.health.score}/100 <span class="grade-sub">{plan.health.grade}</span></b>
       </button>
     </div>
   {/if}
@@ -596,13 +609,15 @@
         {/each}
       </div>
 
-      <!-- Modern Rounded Chat Composer -->
+      <!-- Modern Auto-Growing Multi-line Chat Composer -->
       <form class="chat-composer" on:submit|preventDefault={() => send()}>
         <textarea
+          bind:this={composerEl}
           rows="1"
           bind:value={input}
           disabled={sending}
-          placeholder={listening ? '🎤 Ouvindo em português…' : 'Converse ou diga o que aconteceu hoje…'}
+          placeholder={listening ? '🎤 Ouvindo em português…' : 'Escreva sua mensagem ou conte o que aconteceu hoje…'}
+          on:input={autoResizeComposer}
           on:keydown={(e) => {
             if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
               e.preventDefault();
@@ -610,22 +625,24 @@
             }
           }}
         ></textarea>
-        {#if voiceSupported}
-          <button
-            type="button"
-            class="icon-action voice-btn"
-            class:is-listening={listening}
-            aria-pressed={listening}
-            aria-label={listening ? 'Parar voz' : 'Falar pelo microfone'}
-            disabled={sending}
-            on:click={toggleVoice}
-          >
-            {listening ? '⏹' : '🎤'}
+        <div class="composer-actions">
+          {#if voiceSupported}
+            <button
+              type="button"
+              class="icon-action voice-btn"
+              class:is-listening={listening}
+              aria-pressed={listening}
+              aria-label={listening ? 'Parar voz' : 'Falar pelo microfone'}
+              disabled={sending}
+              on:click={toggleVoice}
+            >
+              {listening ? '⏹' : '🎤'}
+            </button>
+          {/if}
+          <button type="submit" class="icon-action send-btn primary" aria-label="Enviar mensagem" disabled={sending || input.trim().length < 2}>
+            ↑
           </button>
-        {/if}
-        <button type="submit" class="icon-action send-btn primary" aria-label="Enviar mensagem" disabled={sending || input.trim().length < 2}>
-          ↑
-        </button>
+        </div>
       </form>
     </div>
 
@@ -810,7 +827,8 @@
     cursor: pointer;
     min-width: 0;
   }
-  .live-pill b { display: block; font-size: .88rem; margin-top: .1rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .live-pill b { display: flex; align-items: baseline; gap: .3rem; font-size: .88rem; margin-top: .1rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .grade-sub { font-size: .68rem; font-weight: 650; color: var(--muted); }
 
   .mobile-switch {
     display: grid;
@@ -940,24 +958,46 @@
 
   .chat-composer {
     display: flex;
-    align-items: center;
-    gap: .45rem;
-    padding: .4rem .45rem .4rem .8rem;
-    border-radius: 999px;
+    align-items: flex-end;
+    gap: .5rem;
+    padding: .5rem .5rem .5rem .95rem;
+    border-radius: 22px;
     background: var(--soft);
     border: 1px solid var(--line);
+    transition: border-color 150ms ease, box-shadow 150ms ease;
+  }
+  .chat-composer:focus-within {
+    border-color: #6366f1;
+    box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.16);
   }
   .chat-composer textarea {
     flex: 1;
+    min-width: 0;
+    min-height: 44px;
+    max-height: 176px;
     border: 0;
     background: transparent;
     resize: none;
-    padding: .35rem 0;
-    font-size: .88rem;
-    line-height: 1.35;
-    max-height: 92px;
+    padding: .55rem 0;
+    font-size: .95rem;
+    line-height: 1.45;
     color: inherit;
     outline: none;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    box-sizing: border-box;
+  }
+  .composer-actions {
+    display: flex;
+    align-items: center;
+    gap: .35rem;
+    flex-shrink: 0;
+    padding-bottom: .1rem;
+  }
+  @media (max-width: 640px) {
+    .chat-composer textarea {
+      font-size: 16px;
+    }
   }
   .icon-action {
     width: 40px;

@@ -102,7 +102,7 @@
 {#if accessReady}
   <div class="min-h-screen text-slate-900">
     {#if $page.url.pathname !== '/login' && !$page.url.pathname.startsWith('/compartilhar/')}
-      <header class="sticky top-0 z-40 border-b border-slate-200/80 bg-white/85 backdrop-blur-xl">
+      <header class="app-header sticky top-0 z-40 border-b backdrop-blur-xl">
         <div class="mx-auto flex w-full max-w-7xl flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 sm:px-6 sm:py-3.5 lg:px-8">
           <a href="/financeiro" class="brand-link flex items-center gap-2.5" aria-label="Dinheiro início">
             <img
@@ -177,6 +177,16 @@
 <VaultLock />
 
 <style lang="postcss">
+  .app-header {
+    background: rgba(255, 255, 255, 0.86);
+    border-bottom-color: rgba(226, 232, 240, 0.85);
+  }
+
+  :global(html.dark) .app-header {
+    background: rgba(11, 17, 32, 0.88);
+    border-bottom-color: rgba(51, 65, 85, 0.7);
+  }
+
   :global(.nav-active) {
     background: white;
     color: #3730a3;
