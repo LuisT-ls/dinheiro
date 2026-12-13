@@ -1,98 +1,465 @@
 <script lang="ts">
-  import { currencyInput } from "$lib/currencyInput";
-  import { financeToday, closedUnpaidInvoices, invoiceReminder } from "$lib/invoiceAlerts";
-  import Accounts from "$lib/Accounts.svelte";
-  import Cards from "$lib/Cards.svelte";
-  import type { CreditCard, CardPurchase, CardInvoice } from "$lib/api";
-  import Planning from "$lib/Planning.svelte";
-  import { financeAction, type CategoryBudget, type PlanSeries } from "$lib/api";
+  import { browser } from '$app/environment';
+  import { currencyInput } from '$lib/currencyInput';
+  import { financeToday, closedUnpaidInvoices, invoiceReminder } from '$lib/invoiceAlerts';
+  import Accounts from '$lib/Accounts.svelte';
+  import Cards from '$lib/Cards.svelte';
+  import Planning from '$lib/Planning.svelte';
   import { onMount, tick } from 'svelte';
-  import { getLedger, addAccount, addEntry, editAccount, removeAccountData, type BankAccount, type LedgerEntry } from '$lib/api';
-  import { accountBalances, history, labels, money, summary } from '$lib/finance';
+  import {
+    addAccount,
+    addEntry,
+    deleteCardPurchase,
+    deleteEntry,
+    editAccount,
+    exportFinanceBackup,
+    financeAction,
+    getLedger,
+    getQuotes,
+    parseSmartEntry,
+    removeAccountData,
+    type AccountType,
+    type BankAccount,
+    type CardInvoice,
+    type CardPurchase,
+    type CategoryBudget,
+    type CategoryRule,
+    type CreditCard,
+    type EntryScope,
+    type FinancialGoal,
+    type LedgerEntry,
+    type PlanSeries,
+    type QuoteResponse,
+    type SmartEntrySuggestion,
+  } from '$lib/api';
+  import {
+    accountBalances,
+    accountTypeLabels,
+    categoryBreakdown,
+    computePosition,
+    hideValues,
+    history,
+    labels,
+    money,
+    parseTagsInput,
+    purchasesToActivity,
+    shiftIsoMonth,
+    summary,
+    type ExpenseBasis,
+  } from '$lib/finance';
+  import { exportJsonBackup, exportStatementCsv, exportStatementPdf } from '$lib/financeExport';
 
-  const sections = ['Visão geral', 'Movimentações', 'Contas', 'Cartões', 'Planejamento'];
-  let section = 'Visão geral';
-  async function navigate(next: string, target?: string) {
+  const sections = ['Visão geral', 'Movimentações', 'Contas', 'Cartões', 'Planejamento'] as const;
+  let section: (typeof sections)[number] = 'Visão geral';
+  let planningTab: 'Agenda' | 'Limites' | 'Metas' | 'Regras' | 'Conciliação' = 'Agenda';
+
+  let accounts: BankAccount[] = [], entries: LedgerEntry[] = [];
+  let cards: CreditCard[] = [], purchases: CardPurchase[] = [], invoices: CardInvoice[] = [];
+  let plans: PlanSeries[] = [], budgets: CategoryBudget[] = [];
+  let goals: FinancialGoal[] = [], rules: CategoryRule[] = [];
+  let quotes: QuoteResponse[] = [];
+
+  let ready = false, busy = false, error = '', feedback = '', storage: string | undefined;
+  let lastLoadedAt = 0;
+
+  let today = financeToday();
+  let month = today.slice(0, 7);
+  let expenseBasis: ExpenseBasis = browser && localStorage.getItem('dinheiro-basis') === 'purchase' ? 'purchase' : 'installments';
+  function setBasis(next: ExpenseBasis) {
+    expenseBasis = next;
+    if (browser) localStorage.setItem('dinheiro-basis', next);
+  }
+
+  // Statement filters
+  type RangePreset = 'month' | '30d' | '90d' | 'year' | 'all' | 'custom';
+  let rangePreset: RangePreset = 'month';
+  let customStart = '', customEnd = '';
+  let filterAccount = '', filterKind = '', filterCategory = '', filterMethod = '', filterScope = '', filterTag = '', search = '';
+
+  // Batch selection in statement
+  let selectedKeys = new Set<string>();
+  let bulkCategory = '', bulkScope: '' | EntryScope = '', bulkKind: '' | 'fixo' | 'variável' = '', bulkTag = '';
+
+  // Smart AI quick entry
+  let smartText = '', smartBusy = false, smartError = '';
+  let smartPreview: SmartEntrySuggestion | null = null;
+
+  // Dialog & form state
+  let cardsPanel: Cards;
+  let creditAccount = '', selectedCard = '';
+  let day = today, account = '', destination = '', description = '', name = '';
+  let accountType: AccountType = 'checking';
+  let opening: number | undefined = 0, amount: number | undefined;
+  let kind: LedgerEntry['kind'] = 'entrada';
+  let paymentMethod: 'debit' | 'credit' = 'debit', expenseCard = '', purchaseRequest = '';
+  let expenseInstallments = 1;
+  let category = '', scope: EntryScope = 'pessoal', tagsInput = '', notes = '';
+  let editing: LedgerEntry | undefined;
+  let selected: BankAccount | undefined;
+  let deletingEntry: LedgerEntry | undefined;
+  type Form = 'account' | 'entry' | 'transfer' | 'edit' | 'clear' | 'delete' | 'delete_entry';
+  let form: Form = 'entry', dialog: HTMLDialogElement, formError = '';
+
+  async function navigate(next: (typeof sections)[number], target?: string) {
     section = next;
     await tick();
     document.getElementById(target || 'finance-content')?.focus();
   }
+
   async function quickEntry(type: LedgerEntry['kind']) {
     await openForm(active.length || cards.length ? 'entry' : 'account');
     kind = type;
   }
-  function shiftMonth(offset: number) {
-    const [year, number] = period.split('-').map(Number);
-    const next = new Date(year, number - 1 + offset, 1);
-    month = next.getFullYear() + '-' + String(next.getMonth()+1).padStart(2,'0');
-  }
-  $: categoryOptions = [...new Set(['Alimentação','Moradia','Transporte','Saúde','Lazer',...budgets.map(b=>b.category),...activity.map(e=>e.category || 'Sem categoria')])].sort();
-  $: upcoming = [
-    ...plans.flatMap(p => p.rows.filter(r => !r.settled).map(r => ({day:r.day, name:r.description, amount:r.amount, estimated:r.estimated, target:'Planejamento',flow:r.kind==='entrada'?'income':'expense'}))),
-    ...invoices.filter(i => !i.paid).map(i => ({day:i.due, name:'Fatura · '+(cards.find(c=>c.id===i.card)?.name || 'Cartão'),amount:i.amount,estimated:false, target:'Cartões',flow:'expense'}))
-  ].sort((a,b)=>a.day.localeCompare(b.day)).slice(0,4);
-  let accounts: BankAccount[] = [], entries: LedgerEntry[] = [];
-  let ready = false, busy = false, error = '', feedback = '', storage: string | undefined;
-  let filterAccount = '', filterKind = '', search = '';
-  let today = financeToday();
-  let cardsPanel: Cards;
-  $: closingAlerts = closedUnpaidInvoices(invoices, today);
-  let month = today.slice(0,7), day = today, account = '', destination = '', description = '', name = '';
-  let opening: number | undefined = 0, amount: number | undefined;
-  let kind: LedgerEntry['kind'] = 'entrada';
-  type Form = 'account' | 'entry' | 'transfer' | 'edit' | 'clear' | 'delete';
-  let cards: CreditCard[] = [], purchases: CardPurchase[] = [], invoices: CardInvoice[] = [];
-  let plans: PlanSeries[] = [], budgets: CategoryBudget[] = [];
-  let creditAccount = '', selectedCard = '';
-  let paymentMethod: 'debit' | 'credit' = 'debit', expenseCard = '', purchaseRequest = '';
-  let expenseInstallments = 1;
-  let category = '', filterCategory = '', editing: LedgerEntry | undefined;
-  $: active = accounts.filter(a => !a.archived);
-  $: eligible = accounts.filter(a => !a.archived || editing?.account === a.id || editing?.destination === a.id);
-  let selected: BankAccount | undefined;
-  $: affected = selected ? entries.filter(e => e.account === selected?.id || e.destination === selected?.id) : [];
-  let form: Form = 'entry', dialog: HTMLDialogElement, formError = '';
 
-  $: period = month || today.slice(0,7);
-  $: purchasesAsEntries = purchases.map(p => ({...p, account:p.card}));
-  let activity: LedgerEntry[];
-  $: activity = [...entries, ...purchasesAsEntries];
-  $: monthly = activity.filter(e => e.day.startsWith(period)).sort((a,b) => b.day.localeCompare(a.day));
-  $: statement = monthly.filter(e => (!filterAccount || e.account === filterAccount || e.destination === filterAccount || (e.card && cards.find(c => c.id === e.card)?.account === filterAccount))
-    && (!filterCategory || (!e.invoice && (e.kind === 'fixo' || e.kind === 'variável') && (e.category || 'Sem categoria').toLowerCase() === filterCategory.toLowerCase())) && (!filterKind || e.kind === filterKind) && e.description.toLocaleLowerCase().includes(search.trim().toLocaleLowerCase()));
-  $: totals = summary(monthly.filter(e => !e.invoice));
+  function shiftMonth(offset: number) {
+    month = shiftIsoMonth(period, offset);
+  }
+
+  function dateDaysAgo(days: number): string {
+    const [y, m, d] = today.split('-').map(Number);
+    const dt = new Date(y, m - 1, d - days);
+    return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
+  }
+
+  $: period = month || today.slice(0, 7);
+  $: prevPeriod = shiftIsoMonth(period, -1);
+  $: active = accounts.filter((a) => !a.archived);
+  $: eligible = accounts.filter((a) => !a.archived || editing?.account === a.id || editing?.destination === a.id);
+  $: affected = selected ? entries.filter((e) => e.account === selected?.id || e.destination === selected?.id) : [];
+  $: closingAlerts = closedUnpaidInvoices(invoices, today);
+
+  $: purchasesActivity = purchasesToActivity(purchases, expenseBasis);
+  $: activity = [...entries, ...purchasesActivity];
+  $: monthly = activity.filter((e) => e.day.startsWith(period)).sort((a, b) => b.day.localeCompare(a.day));
+  $: prevMonthly = activity.filter((e) => e.day.startsWith(prevPeriod));
+
+  $: totals = summary(monthly);
   $: expenses = totals.fixo + totals.variável;
+  $: netResult = totals.entrada - expenses;
+  $: savingsRate = totals.entrada > 0 ? Math.round((netResult / totals.entrada) * 100) : null;
+
   $: balances = accountBalances(accounts, entries);
-  $: chart = history(entries, period);
-  $: peak = Math.max(1, ...chart.flatMap(m => [m.income, m.expenses]));
-  $: names = new Map([...accounts,...cards].map(a => [a.id, a.name]));
-  $: if (destination === account || !destination) destination = eligible.find(a => a.id !== account)?.id ?? '';
+  $: position = computePosition({ accounts, balances, plans, invoices, period });
+  $: chart = history(entries, purchases, period, expenseBasis);
+  $: peak = Math.max(1, ...chart.flatMap((m) => [m.income, m.expenses]));
+  $: categories = categoryBreakdown(monthly, prevMonthly);
+  $: names = new Map([...accounts, ...cards].map((a) => [a.id, a.name]));
+
+  $: categoryOptions = [
+    ...new Set([
+      'Alimentação', 'Moradia', 'Transporte', 'Saúde', 'Lazer', 'Assinaturas',
+      'Educação', 'Compras', 'Salário', 'Serviços', 'Investimentos',
+      ...budgets.map((b) => b.category),
+      ...activity.map((e) => e.category || 'Sem categoria'),
+    ]),
+  ].sort();
+
+  $: allTags = [...new Set(activity.flatMap((e) => e.tags || []))].sort();
+
+  $: budgetAlerts = budgets
+    .filter((b) => b.month === period)
+    .map((b) => {
+      const spent = monthly
+        .filter((e) => !e.invoice && (e.kind === 'fixo' || e.kind === 'variável') && (e.category || 'Sem categoria').toLowerCase() === b.category.toLowerCase())
+        .reduce((s, e) => s + e.amount, 0);
+      const pct = b.amount > 0 ? Math.round((spent / b.amount) * 100) : 0;
+      return { ...b, spent, pct };
+    })
+    .filter((b) => b.pct >= 80)
+    .sort((a, b) => b.pct - a.pct);
+
+  $: upcoming = [
+    ...plans.flatMap((p) =>
+      p.rows
+        .filter((r) => !r.settled)
+        .map((r) => ({ day: r.day, name: r.description, amount: r.amount, estimated: r.estimated, target: 'Planejamento' as const, flow: r.kind === 'entrada' ? 'income' : 'expense' })),
+    ),
+    ...invoices
+      .filter((i) => !i.paid)
+      .map((i) => ({ day: i.due, name: 'Fatura · ' + (cards.find((c) => c.id === i.card)?.name || 'Cartão'), amount: i.amount, estimated: false, target: 'Cartões' as const, flow: 'expense' })),
+  ]
+    .sort((a, b) => a.day.localeCompare(b.day))
+    .slice(0, 5);
+
+  $: linkedQuoteIds = new Set([
+    ...entries.map((e) => e.quote_id).filter(Boolean),
+    ...plans.flatMap((p) => p.rows.map((r) => r.quote_id).filter(Boolean)),
+  ]);
+  $: pendingQuotes = quotes.filter((q) => (q.status === 'aprovado' || q.status === 'concluido') && !linkedQuoteIds.has(q.id));
+
+  // Statement flexible period + filters
+  $: statementBase = activity
+    .filter((e) => {
+      if (rangePreset === 'month') return e.day.startsWith(period);
+      if (rangePreset === '30d') return e.day >= dateDaysAgo(30) && e.day <= today;
+      if (rangePreset === '90d') return e.day >= dateDaysAgo(90) && e.day <= today;
+      if (rangePreset === 'year') return e.day.startsWith(today.slice(0, 4));
+      if (rangePreset === 'custom') {
+        if (customStart && e.day < customStart) return false;
+        if (customEnd && e.day > customEnd) return false;
+        return true;
+      }
+      return true;
+    })
+    .sort((a, b) => b.day.localeCompare(a.day));
+
+  $: statement = statementBase.filter((e) => {
+    if (filterAccount && e.account !== filterAccount && e.destination !== filterAccount && !(e.card && cards.find((c) => c.id === e.card)?.account === filterAccount)) return false;
+    if (filterCategory && (e.category || 'Sem categoria').toLowerCase() !== filterCategory.toLowerCase()) return false;
+    if (filterKind && e.kind !== filterKind) return false;
+    if (filterMethod === 'debit' && (e.card || e.invoice)) return false;
+    if (filterMethod === 'credit' && !e.card) return false;
+    if (filterMethod === 'invoice' && !e.invoice) return false;
+    if (filterScope && (e.scope || 'pessoal') !== filterScope) return false;
+    if (filterTag && !(e.tags || []).some((t) => t.toLowerCase() === filterTag.toLowerCase())) return false;
+    if (search.trim()) {
+      const q = search.trim().toLocaleLowerCase('pt-BR');
+      const hay = [e.description, e.category || '', e.notes || '', ...(e.tags || [])].join(' ').toLocaleLowerCase('pt-BR');
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  $: statementTotals = (() => {
+    let income = 0, out = 0;
+    for (const e of statement) {
+      if (e.invoice || e.kind === 'transferência') continue;
+      if (e.kind === 'entrada') income += e.amount;
+      else out += e.amount;
+    }
+    return { income, expenses: out, net: income - out };
+  })();
+
+  $: groupedStatement = (() => {
+    const groups: { day: string; net: number; items: LedgerEntry[] }[] = [];
+    const map = new Map<string, { day: string; net: number; items: LedgerEntry[] }>();
+    for (const e of statement) {
+      let g = map.get(e.day);
+      if (!g) {
+        g = { day: e.day, net: 0, items: [] };
+        map.set(e.day, g);
+        groups.push(g);
+      }
+      g.items.push(e);
+      if (!e.invoice && e.kind !== 'transferência') {
+        g.net += e.kind === 'entrada' ? e.amount : -e.amount;
+      }
+    }
+    return groups;
+  })();
+
+  // SVG Donut chart segments
+  $: donutSegments = (() => {
+    const R = 52;
+    const C = 2 * Math.PI * R;
+    let offset = 0;
+    return categories.slice(0, 8).map((item) => {
+      const length = (item.share / 100) * C;
+      const seg = { ...item, dasharray: `${length} ${C - length}`, dashoffset: -offset };
+      offset += length;
+      return seg;
+    });
+  })();
+
+  $: if (destination === account || !destination) destination = eligible.find((a) => a.id !== account)?.id ?? '';
+
+  function entryUniqueKey(e: LedgerEntry) {
+    return `${e.card ? 'p' : 'e'}:${e.id}`;
+  }
+
+  function toggleSelect(e: LedgerEntry) {
+    const k = entryUniqueKey(e);
+    const next = new Set(selectedKeys);
+    if (next.has(k)) next.delete(k);
+    else next.add(k);
+    selectedKeys = next;
+  }
+
+  function toggleSelectAll() {
+    const selectable = statement.filter((e) => !e.invoice);
+    const allSelected = selectable.length > 0 && selectable.every((e) => selectedKeys.has(entryUniqueKey(e)));
+    if (allSelected) {
+      selectedKeys = new Set();
+    } else {
+      selectedKeys = new Set(selectable.map(entryUniqueKey));
+    }
+  }
+
+  async function runBulk(action: 'update' | 'delete') {
+    if (busy || !selectedKeys.size) return;
+    if (action === 'delete' && !window.confirm(`Excluir ${selectedKeys.size} lançamento(s) selecionado(s)? Compras em faturas já pagas serão preservadas.`)) return;
+    busy = true;
+    error = '';
+    try {
+      const ids: string[] = [];
+      const sources: Record<string, 'entries' | 'purchases'> = {};
+      for (const key of selectedKeys) {
+        const [prefix, id] = key.split(':');
+        ids.push(id);
+        sources[id] = prefix === 'p' ? 'purchases' : 'entries';
+      }
+      const res = await financeAction<{ count: number; skipped: number }>('entries/bulk', {
+        ids,
+        sources,
+        action,
+        ...(action === 'update'
+          ? {
+              ...(bulkCategory.trim() ? { category: bulkCategory.trim() } : {}),
+              ...(bulkKind ? { kind: bulkKind } : {}),
+              ...(bulkScope ? { scope: bulkScope } : {}),
+              ...(bulkTag.trim() ? { add_tags: parseTagsInput(bulkTag) } : {}),
+            }
+          : {}),
+      });
+      selectedKeys = new Set();
+      bulkCategory = '';
+      bulkScope = '';
+      bulkKind = '';
+      bulkTag = '';
+      await load();
+      feedback = action === 'delete'
+        ? `${res.count} lançamento(s) excluído(s)${res.skipped ? ` (${res.skipped} protegido(s))` : ''}.`
+        : `${res.count} lançamento(s) atualizado(s) em lote.`;
+    } catch (e) {
+      error = e instanceof Error ? e.message : 'Falha na ação em lote.';
+    } finally {
+      busy = false;
+    }
+  }
 
   async function load() {
-    busy = true; error = '';
+    busy = true;
+    error = '';
     try {
-      ({ accounts, entries, storage, plans, budgets, cards, purchases, invoices } = await getLedger());
+      const data = await getLedger();
+      accounts = data.accounts || [];
+      entries = data.entries || [];
+      storage = data.storage;
+      plans = data.plans || [];
+      budgets = data.budgets || [];
+      cards = data.cards || [];
+      purchases = data.purchases || [];
+      invoices = data.invoices || [];
+      goals = data.goals || [];
+      rules = data.rules || [];
       ready = true;
-    } catch (reason) { error = reason instanceof Error ? reason.message : 'Falha ao carregar o financeiro.'; }
-    finally { busy = false; }
+      lastLoadedAt = Date.now();
+    } catch (reason) {
+      error = reason instanceof Error ? reason.message : 'Falha ao carregar o financeiro.';
+    } finally {
+      busy = false;
+    }
   }
+
+  async function loadQuotesQuietly() {
+    try {
+      quotes = await getQuotes();
+    } catch {
+      quotes = [];
+    }
+  }
+
   onMount(() => {
     void load();
-    const refresh = () => {
+    void loadQuotesQuietly();
+    // Smart refresh: only reload on tab return if stale (> 5 minutes) instead of polling every 60s.
+    const onVisibility = () => {
       today = financeToday();
-      if (document.visibilityState === 'visible' && !busy && !document.querySelector('dialog[open]')) {
+      const stale = Date.now() - lastLoadedAt > 5 * 60_000;
+      if (document.visibilityState === 'visible' && stale && !busy && !document.querySelector('dialog[open]')) {
         void load();
       }
     };
-    const timer = window.setInterval(refresh, 60_000);
-    window.addEventListener('focus', refresh);
-    document.addEventListener('visibilitychange', refresh);
-    return () => {
-      window.clearInterval(timer);
-      window.removeEventListener('focus', refresh);
-      document.removeEventListener('visibilitychange', refresh);
-    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
   });
+
+  async function interpretSmart() {
+    if (!smartText.trim() || smartBusy) return;
+    smartBusy = true;
+    smartError = '';
+    smartPreview = null;
+    try {
+      smartPreview = await parseSmartEntry(smartText.trim());
+    } catch (e) {
+      smartError = e instanceof Error ? e.message : 'Não foi possível interpretar o lançamento.';
+    } finally {
+      smartBusy = false;
+    }
+  }
+
+  async function confirmSmartPreview() {
+    if (!smartPreview || !smartPreview.amount || busy) return;
+    busy = true;
+    smartError = '';
+    try {
+      if (smartPreview.method === 'credit' && smartPreview.kind !== 'entrada') {
+        const cardId = smartPreview.card || cards[0]?.id;
+        if (!cardId) throw new Error('Cadastre um cartão de crédito primeiro.');
+        await financeAction('cards/' + cardId + '/purchases', {
+          request_id: crypto.randomUUID(),
+          description: smartPreview.description,
+          category: smartPreview.category || 'Sem categoria',
+          day: smartPreview.day,
+          kind: smartPreview.kind,
+          amount: smartPreview.amount,
+          installments: smartPreview.installments || 1,
+          scope: smartPreview.scope || 'pessoal',
+          tags: smartPreview.tags || [],
+        });
+      } else {
+        const accId = smartPreview.account || active[0]?.id;
+        if (!accId) throw new Error('Cadastre uma conta ativa primeiro.');
+        await addEntry({
+          account: accId,
+          description: smartPreview.description,
+          category: smartPreview.category || 'Sem categoria',
+          day: smartPreview.day,
+          kind: smartPreview.kind,
+          amount: smartPreview.amount,
+          scope: smartPreview.scope || 'pessoal',
+          tags: smartPreview.tags || [],
+        });
+      }
+      month = smartPreview.day.slice(0, 7);
+      smartPreview = null;
+      smartText = '';
+      await load();
+      feedback = 'Lançamento inteligente salvo!';
+    } catch (e) {
+      smartError = e instanceof Error ? e.message : 'Falha ao salvar lançamento.';
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function editSmartInModal() {
+    if (!smartPreview) return;
+    const p = smartPreview;
+    await openForm('entry');
+    kind = p.kind;
+    paymentMethod = p.kind === 'entrada' ? 'debit' : p.method;
+    account = p.account || active[0]?.id || '';
+    expenseCard = p.card || cards[0]?.id || '';
+    expenseInstallments = p.installments || 1;
+    category = p.category || '';
+    amount = p.amount ? p.amount / 100 : undefined;
+    day = p.day || today;
+    description = p.description || '';
+    scope = p.scope || 'pessoal';
+    tagsInput = (p.tags || []).join(', ');
+    smartPreview = null;
+  }
+
+  async function downloadBackup() {
+    try {
+      const data = await exportFinanceBackup();
+      exportJsonBackup(data);
+      feedback = 'Backup JSON baixado com sucesso.';
+    } catch (e) {
+      error = e instanceof Error ? e.message : 'Falha ao gerar backup.';
+    }
+  }
 
   async function payFromAlert(invoice: CardInvoice) {
     creditAccount = '';
@@ -102,262 +469,1078 @@
   }
 
   async function openForm(next: Form, target?: BankAccount, entry?: LedgerEntry) {
-    form = next; formError = ''; feedback = ''; name = ''; description = ''; opening = 0;
-    amount = undefined; kind = 'entrada'; day = today; account = filterAccount || accounts[0]?.id || '';
-    expenseInstallments=1; paymentMethod='debit'; expenseCard=cards.find(c=>c.account===account)?.id || cards[0]?.id || ''; purchaseRequest=crypto.randomUUID();
-    editing = entry; category = ''; selected = target;
-    account = active.find(a => a.id === filterAccount)?.id || active[0]?.id || '';
-    if (entry) {
-      paymentMethod=entry.card?'credit':'debit';
-      expenseCard=entry.card || expenseCard;
-      expenseInstallments=purchases.find(p=>p.id===entry.id)?.installments || 1;
-      account = entry.card ? active.find(a=>a.id===cards.find(c=>c.id===entry.card)?.account)?.id || active[0]?.id || '' : entry.account;
-      day = entry.day; kind = entry.kind; description = entry.description;
-      destination = entry.destination || ''; amount = entry.amount / 100; category = entry.category || '';
+    form = next;
+    formError = '';
+    feedback = '';
+    name = '';
+    accountType = 'checking';
+    description = '';
+    opening = 0;
+    amount = undefined;
+    kind = 'entrada';
+    day = today;
+    expenseInstallments = 1;
+    paymentMethod = 'debit';
+    expenseCard = cards.find((c) => c.account === filterAccount)?.id || cards[0]?.id || '';
+    purchaseRequest = crypto.randomUUID();
+    editing = entry;
+    deletingEntry = next === 'delete_entry' ? entry : undefined;
+    category = '';
+    scope = 'pessoal';
+    tagsInput = '';
+    notes = '';
+    selected = target;
+    account = active.find((a) => a.id === filterAccount)?.id || active[0]?.id || '';
+
+    if (entry && next !== 'delete_entry') {
+      const originalPurchase = entry.card ? purchases.find((p) => p.id === entry.id) : undefined;
+      paymentMethod = entry.card ? 'credit' : 'debit';
+      expenseCard = entry.card || expenseCard;
+      expenseInstallments = originalPurchase?.installments || 1;
+      account = entry.card
+        ? active.find((a) => a.id === cards.find((c) => c.id === entry.card)?.account)?.id || active[0]?.id || ''
+        : entry.account;
+      day = originalPurchase?.day || entry.day;
+      kind = entry.kind;
+      description = entry.description;
+      destination = entry.destination || '';
+      amount = (originalPurchase?.amount ?? entry.originalAmount ?? entry.amount) / 100;
+      category = entry.category || '';
+      scope = entry.scope || 'pessoal';
+      tagsInput = (entry.tags || []).join(', ');
+      notes = entry.notes || '';
     }
-    if (target) { name = target.name; opening = target.opening / 100; }
+    if (target) {
+      name = target.name;
+      opening = target.opening / 100;
+      accountType = target.type || 'checking';
+    }
     await tick();
     dialog.showModal();
   }
 
   async function save() {
     if (busy) return;
-    busy = true; formError = '';
+    busy = true;
+    formError = '';
     try {
-      if (form === 'edit' && selected) {
-        const updated = { ...selected, name: name.trim(), opening: Math.round((opening ?? 0) * 100) };
-        await editAccount(selected.id, { name: updated.name, opening: updated.opening, archived: updated.archived });
-        accounts = accounts.map(a => a.id === updated.id ? updated : a);
+      if (form === 'delete_entry' && deletingEntry) {
+        if (deletingEntry.card) {
+          await deleteCardPurchase(deletingEntry.id);
+          feedback = 'Compra removida e limite restaurado.';
+        } else {
+          await deleteEntry(deletingEntry.id);
+          feedback = 'Lançamento excluído.';
+        }
+        await load();
+      } else if (form === 'edit' && selected) {
+        const updated = { ...selected, name: name.trim(), opening: Math.round((opening ?? 0) * 100), type: accountType };
+        await editAccount(selected.id, { name: updated.name, opening: updated.opening, archived: updated.archived, type: updated.type });
+        accounts = accounts.map((a) => (a.id === updated.id ? updated : a));
         feedback = 'Conta atualizada.';
       } else if ((form === 'clear' || form === 'delete') && selected) {
         const id = selected.id;
         await removeAccountData(id, form === 'clear');
-        entries = entries.filter(e => e.account !== id && e.destination !== id);
+        entries = entries.filter((e) => e.account !== id && e.destination !== id);
         if (form === 'delete') {
-          accounts = accounts.filter(a => a.id !== id);
-          cards = cards.map(c => c.account === id ? {...c, account:null} : c);
+          accounts = accounts.filter((a) => a.id !== id);
+          cards = cards.map((c) => (c.account === id ? { ...c, account: null } : c));
           if (creditAccount === id) creditAccount = '';
           if (filterAccount === id) filterAccount = '';
         }
         feedback = form === 'clear' ? 'Movimentações removidas.' : 'Conta excluída.';
       } else if (form === 'account') {
-        const created = await addAccount({ name: name.trim(), opening: Math.round((opening ?? 0) * 100) });
+        const created = await addAccount({ name: name.trim(), opening: Math.round((opening ?? 0) * 100), type: accountType });
         accounts = [...accounts, created];
         feedback = 'Conta cadastrada.';
-      } else if (form==='entry' && editing && (kind==='fixo' || kind==='variável')) {
-        await financeAction('cards/expenses/'+editing.id, {
-          source:editing.card?'purchases':'entries', method:paymentMethod,
-          account:paymentMethod==='debit'?account:null, card:paymentMethod==='credit'?expenseCard:null,
-          description:description.trim(), category:category.trim() || 'Sem categoria', day,kind,
-          amount:Math.round((amount ?? 0)*100), installments:expenseInstallments
-        }, 'PUT');
-        await load(); month=day.slice(0,7); filterAccount=''; filterKind=''; filterCategory=''; search='';
-        feedback='Lançamento atualizado.';
-      } else if (form==='entry' && !editing && kind!=='entrada' && paymentMethod==='credit') {
-        await financeAction('cards/'+expenseCard+'/purchases', {
-          request_id:purchaseRequest, description:description.trim(), category:category.trim() || 'Sem categoria',
-          day, kind, amount:Math.round((amount ?? 0)*100), installments:1
+      } else if (form === 'entry' && editing && (kind === 'fixo' || kind === 'variável')) {
+        await financeAction(
+          'cards/expenses/' + editing.id,
+          {
+            source: editing.card ? 'purchases' : 'entries',
+            method: paymentMethod,
+            account: paymentMethod === 'debit' ? account : null,
+            card: paymentMethod === 'credit' ? expenseCard : null,
+            description: description.trim(),
+            category: category.trim() || 'Sem categoria',
+            day,
+            kind,
+            amount: Math.round((amount ?? 0) * 100),
+            installments: expenseInstallments,
+            scope,
+            tags: parseTagsInput(tagsInput),
+            notes: notes.trim() || null,
+          },
+          'PUT',
+        );
+        await load();
+        month = day.slice(0, 7);
+        feedback = 'Lançamento atualizado.';
+      } else if (form === 'entry' && !editing && kind !== 'entrada' && paymentMethod === 'credit') {
+        await financeAction('cards/' + expenseCard + '/purchases', {
+          request_id: purchaseRequest,
+          description: description.trim(),
+          category: category.trim() || 'Sem categoria',
+          day,
+          kind,
+          amount: Math.round((amount ?? 0) * 100),
+          installments: expenseInstallments,
+          scope,
+          tags: parseTagsInput(tagsInput),
+          notes: notes.trim() || null,
         });
-        await load(); month=day.slice(0,7); filterAccount=''; filterKind=''; filterCategory=''; search='';
-        feedback='Gasto registrado na fatura do cartão.';
+        await load();
+        month = day.slice(0, 7);
+        feedback = expenseInstallments > 1 ? `Compra em ${expenseInstallments}x registrada nas faturas.` : 'Gasto registrado na fatura do cartão.';
       } else {
         const transfer = form === 'transfer';
-        const payload = { category: category.trim() || "Sem categoria", account, day, description: description.trim() || 'Transferência entre contas',
-          kind: transfer ? 'transferência' as const : kind, amount: Math.round((amount ?? 0) * 100),
-          ...(transfer ? { destination } : {}) };
+        const payload = {
+          category: category.trim() || 'Sem categoria',
+          account,
+          day,
+          description: description.trim() || 'Transferência entre contas',
+          kind: transfer ? ('transferência' as const) : kind,
+          amount: Math.round((amount ?? 0) * 100),
+          scope,
+          tags: parseTagsInput(tagsInput),
+          notes: notes.trim() || null,
+          ...(transfer ? { destination } : {}),
+        };
         const created = editing ? await financeAction<LedgerEntry>('entries/' + editing.id, payload, 'PUT') : await addEntry(payload);
-        entries = editing ? entries.map(e => e.id === created.id ? created : e) : [...entries, created]; month = created.day.slice(0,7);
-        filterKind = ''; search = ''; filterAccount = '';
-        filterCategory = ''; feedback = editing ? 'Lançamento atualizado.' : transfer ? 'Transferência registrada nas duas contas.' : 'Lançamento registrado.';
+        entries = editing ? entries.map((e) => (e.id === created.id ? created : e)) : [...entries, created];
+        month = created.day.slice(0, 7);
+        feedback = editing ? 'Lançamento atualizado.' : transfer ? 'Transferência registrada nas duas contas.' : 'Lançamento registrado.';
       }
       dialog.close();
-      if (form==='entry' || form==='transfer') void navigate('Movimentações','statement');
-    } catch (reason) { formError = reason instanceof Error ? reason.message : 'Falha ao salvar.'; }
-    finally { busy = false; }
+      if (form === 'entry' || form === 'transfer') {
+        void navigate('Movimentações', 'statement');
+      }
+    } catch (reason) {
+      formError = reason instanceof Error ? reason.message : 'Falha ao salvar.';
+    } finally {
+      busy = false;
+    }
   }
+
   async function archive(a: BankAccount) {
-    busy = true; error = '';
+    busy = true;
+    error = '';
     try {
-      await editAccount(a.id, {...a, archived: !a.archived});
-      accounts = accounts.map(item => item.id === a.id ? {...a, archived: !a.archived} : item);
+      await editAccount(a.id, { ...a, type: a.type || 'checking', archived: !a.archived });
+      accounts = accounts.map((item) => (item.id === a.id ? { ...a, archived: !a.archived } : item));
       feedback = a.archived ? 'Conta reativada.' : 'Conta arquivada.';
-    } catch (e) { error = e instanceof Error ? e.message : 'Falha ao atualizar.'; }
-    finally { busy = false; }
+    } catch (e) {
+      error = e instanceof Error ? e.message : 'Falha ao atualizar.';
+    } finally {
+      busy = false;
+    }
+  }
+
+  function clearStatementFilters() {
+    search = '';
+    filterAccount = '';
+    filterCategory = '';
+    filterKind = '';
+    filterMethod = '';
+    filterScope = '';
+    filterTag = '';
+    rangePreset = 'month';
+    customStart = '';
+    customEnd = '';
+    selectedKeys = new Set();
+  }
+
+  function statementPeriodTitle() {
+    if (rangePreset === 'month') return `Mês ${period.split('-').reverse().join('/')}`;
+    if (rangePreset === '30d') return 'Últimos 30 dias';
+    if (rangePreset === '90d') return 'Últimos 90 dias';
+    if (rangePreset === 'year') return `Ano ${today.slice(0, 4)}`;
+    if (rangePreset === 'custom') return `Período ${customStart || 'início'} a ${customEnd || 'hoje'}`;
+    return 'Histórico completo';
   }
 </script>
 
-<datalist id="finance-categories">{#each categoryOptions as option}<option value={option}></option>{/each}</datalist>
-<svelte:head><title>Dashboard financeiro | Dinheiro</title></svelte:head>
-<div class="finance-app"><div class="head page-heading">
-  <div><p class="over">Seu dinheiro, em dia</p><h1>Financeiro</h1></div>
-  {#if ready}<div class="actions"><label class="sr-only" for="month">Mês do dashboard</label><button aria-label="Mês anterior" on:click={()=>shiftMonth(-1)}>‹</button><input id="month" type="month" bind:value={month} on:blur={() => month ||= today.slice(0,7)} /><button aria-label="Próximo mês" on:click={()=>shiftMonth(1)}>›</button>
-    <button class="primary" on:click={() => openForm(active.length || cards.length ? 'entry' : 'account')}>＋ {active.length || cards.length ? 'Novo lançamento' : 'Cadastrar primeira conta'}</button></div>{/if}
-</div>
-<nav class="section-nav" aria-label="Seções do financeiro">{#each sections as item}<button aria-current={section===item?'page':undefined} on:click={()=>navigate(item)}>{item}{#if item==='Cartões' && closingAlerts.length}<span class="alert-count" aria-label={closingAlerts.length+' faturas aguardando pagamento'}>{closingAlerts.length}</span>{/if}</button>{/each}</nav>
-<div id="finance-content" tabindex="-1">
-{#if feedback}<p role="status" class="notice">{feedback}</p>{/if}
-{#if error}<p role="alert">{error}</p><button on:click={load}>Tentar novamente</button>{/if}
-{#if !ready && busy}<p>Carregando dashboard…</p>{/if}
-{#if ready}
-{#if closingAlerts.length}
-<section class="invoice-alerts" aria-labelledby="invoice-alert-title">
-  <h2 id="invoice-alert-title">Faturas para pagar <span class="alert-count">{closingAlerts.length}</span></h2>
-  <p role="status">{closingAlerts.length===1?'Uma fatura fechada aguarda pagamento.':closingAlerts.length+' faturas fechadas aguardam pagamento.'}</p>
-  {#each closingAlerts as invoice (invoice.id)}
-    <div class="invoice-alert">
-      <div><strong>{cards.find(card=>card.id===invoice.card)?.name || 'Cartão de crédito'} · {invoiceReminder(invoice,today)}</strong>
-        <small>Fechamento {invoice.closing.split('-').reverse().join('/')} · Vencimento {invoice.due.split('-').reverse().join('/')}</small>
-      </div>
-      <strong data-flow="expense">{money(invoice.amount)}</strong>
-      <button disabled={busy} on:click={()=>payFromAlert(invoice)}>{active.length?'Registrar pagamento':'Ver fatura'}</button>
+<datalist id="finance-categories">
+  {#each categoryOptions as option}<option value={option}></option>{/each}
+</datalist>
+<svelte:head><title>Gestor financeiro | Dinheiro</title></svelte:head>
+
+<div class="finance-app">
+  <div class="head page-heading">
+    <div>
+      <p class="over">Controle total do seu dinheiro</p>
+      <h1>Financeiro</h1>
     </div>
-  {/each}
-</section>
-{/if}
-{#if section==='Visão geral'}
-{#if !accounts.length && !cards.length}<section class="welcome"><div><h2>Seu controle financeiro começa aqui</h2><p>Cadastre sua conta e informe o saldo atual para acompanhar as próximas movimentações.</p></div><button class="primary" on:click={()=>openForm('account')}>Adicionar minha conta</button></section>{/if}
-<div class="metrics">
-  <article class="balance"><p>Saldo consolidado</p><strong>{money([...balances.values()].reduce((s,v) => s+v,0))}</strong><small>{accounts.length} {accounts.length === 1 ? 'conta cadastrada' : 'contas cadastradas'}</small></article>
-  <article><p><i class="income-icon">↙</i> Entradas</p><strong data-flow="income">{money(totals.entrada)}</strong><small>Recebimentos do mês</small></article>
-  <article><p><i class="expense-icon">↗</i> Gastos</p><strong data-flow="expense">{money(expenses)}</strong><small>Inclui compras no crédito</small></article>
-  <article><p><i class="purple">≈</i> Resultado mensal</p><strong data-flow={totals.entrada-expenses<0?'expense':totals.entrada-expenses>0?'income':'neutral'}>{money(totals.entrada-expenses)}</strong><small>Entradas menos gastos</small></article>
-</div>
-<div class="quick-actions"><button data-flow="expense" on:click={()=>quickEntry('variável')}><span>↗</span> Registrar gasto</button><button data-flow="income" on:click={()=>quickEntry('entrada')}><span>↙</span> Registrar entrada</button><button disabled={active.length<2} on:click={()=>openForm('transfer')}><span>⇄</span> Transferir</button><button on:click={()=>navigate('Planejamento')}><span>◷</span> Planejar o mês</button></div>
-<div class="analysis-grid">
-<section class="panel"><div class="head"><div><p class="over">Últimos seis meses</p><h2>Fluxo de caixa</h2></div>
-<div class="legend"><span>● Entradas</span><span>● Saídas</span></div></div>
-<div class="chart">{#each chart as m}
-  <button class="column" aria-label={m.key + ', entradas ' + money(m.income) + ', saídas ' + money(m.expenses)} aria-pressed={month === m.key} title={money(m.income) + ' em entradas · ' + money(m.expenses) + ' em saídas'} on:click={() => month = m.key}>
-    <span class="bars"><i style:height={m.income / peak * 100 + '%'}></i><i style:height={m.expenses / peak * 100 + '%'}></i></span><b>{m.label}</b>
-  </button>{/each}</div>
-{#if !chart.some(m => m.income || m.expenses)}<small>Os lançamentos aparecerão no gráfico assim que forem registrados.</small>{/if}
-</section>
-<section class="panel"><p class="over">Despesas do mês</p><h2>Composição dos gastos</h2>
-  {#each ['fixo','variável'] as k}
-    {@const value = k === 'fixo' ? totals.fixo : totals.variável}
-    <div class="split"><span>{k === 'fixo' ? 'Fixos' : 'Variáveis'}</span><b data-flow="expense">{money(value)}</b></div>
-    <div class="track"><i class:variable={k === 'variável'} style:width={(expenses ? value / expenses * 100 : 0) + '%'}></i></div>
-  {/each}
-</section>
-</div>
-<section class="panel upcoming"><div class="head"><div><p class="over">Acompanhe de perto</p><h2>Próximos compromissos</h2></div><button on:click={()=>navigate('Planejamento')}>Abrir agenda →</button></div>
-{#each upcoming as item}<button class="due-row" on:click={()=>navigate(item.target)}><span><b>{item.name}</b><small>{item.day.split('-').reverse().join('/')} · {item.estimated && item.flow==='income'?'Recebimento previsto':item.day<today?'Em atraso':'Pendente'}</small></span><strong data-flow={item.flow}>{item.flow==='income'?'+':'−'} {money(item.amount)} →</strong></button>{:else}<div class="empty">Tudo em dia. Seus próximos agendamentos e faturas aparecerão aqui.</div>{/each}
-</section>
-{/if}
-{#if section==='Contas'}
-<Accounts {accounts} {cards} {invoices} {balances} {busy}
-  create={()=>openForm('account')} transfer={()=>openForm('transfer')}
-  manage={(action,a)=>action==='archive'?archive(a):openForm(action,a)}
-  statement={a=>{filterAccount=a.id;filterKind='';filterCategory='';search='';void navigate('Movimentações','statement');}}
-  spend={async a=>{await openForm('entry');account=a.id;kind='variável';}}
-  credit={(a,c)=>{creditAccount=a.id;selectedCard=c.id;void navigate('Cartões','credit');}} />
-{/if}
-{#if section==='Cartões'}
-<Cards bind:this={cardsPanel} bind:selectedAccount={creditAccount} bind:selectedCard {cards} {purchases} {invoices} {accounts} {load} {today} />
-{/if}
-{#if section==='Planejamento'}
-<Planning {cards} {accounts} {entries} budgetEntries={activity.filter(e => !e.invoice)} {plans} {budgets} {period} {today} {load} balance={[...balances.values()].reduce((a,b) => a+b,0)} inspect={(c) => {filterCategory=c; filterAccount=''; filterKind=''; search=''; void navigate('Movimentações','statement');}} />
-{/if}
-{#if section==='Movimentações'}
-<section class="panel" id="statement" tabindex="-1"><div class="head"><div><p class="over">Movimentações</p><h2>Extrato mensal</h2></div><small>{statement.length} {statement.length === 1 ? 'registro' : 'registros'}</small></div>
-{#if filterCategory}<button on:click={() => filterCategory = ''}>{filterCategory} ×</button>{/if}
-<div class="filters"><input aria-label="Buscar por descrição" placeholder="Buscar por descrição" type="search" bind:value={search} />
-<select aria-label="Filtrar por conta" bind:value={filterAccount}><option value="">Todas as contas</option>{#each accounts as a}<option value={a.id}>{a.name}</option>{/each}</select>
-<select aria-label="Filtrar por tipo" bind:value={filterKind}><option value="">Todos os tipos</option>{#each Object.entries(labels) as [key,label]}<option value={key}>{label}</option>{/each}</select></div>
-{#each statement as e}<div class="row"><div>{#if e.invoice}<b>{e.description}</b>{:else}<button aria-label={'Editar ' + e.description} on:click={() => openForm(e.kind === 'transferência' ? 'transfer' : 'entry', undefined, e)}>{e.description} ✎</button>{/if}<small>{e.day.split('-').reverse().join('/')} · {names.get(e.account)}{e.destination ? ' → ' + names.get(e.destination) : ''} · {e.card ? "Compra no crédito" : e.invoice ? "Pagamento de fatura" : labels[e.kind]} · {e.category || "Sem categoria"}</small></div>
-<strong data-flow={e.kind==='transferência'?'neutral':e.kind==='entrada'?'income':'expense'}>{e.kind === 'transferência' ? (filterAccount ? (filterAccount === e.account ? '−' : '+') : '⇄') : e.kind === 'entrada' ? '+' : '−'} {money(e.amount)}</strong></div>
-{:else}<div class="empty">{monthly.length ? 'Nenhuma movimentação corresponde aos filtros.' : 'Nenhuma movimentação neste mês.'}
-{#if search || filterAccount || filterKind}<button on:click={() => {search = ''; filterAccount = ''; filterKind = '';}}>Limpar filtros</button>{/if}</div>{/each}
-</section>
-{/if}
-{/if}
+    {#if ready}
+      <div class="actions">
+        <div class="month-nav">
+          <label class="sr-only" for="month">Mês de referência</label>
+          <button type="button" aria-label="Mês anterior" on:click={() => shiftMonth(-1)}>‹</button>
+          <input id="month" type="month" bind:value={month} on:blur={() => (month ||= today.slice(0, 7))} />
+          <button type="button" aria-label="Próximo mês" on:click={() => shiftMonth(1)}>›</button>
+        </div>
+        <button
+          type="button"
+          aria-pressed={$hideValues}
+          title={$hideValues ? 'Mostrar valores' : 'Modo privacidade (ocultar valores)'}
+          on:click={() => hideValues.update((v) => !v)}
+        >
+          {$hideValues ? '👁 Mostrar' : '🙈 Ocultar'}
+        </button>
+        <button type="button" title="Baixar backup completo em JSON" on:click={downloadBackup}>⬇ Backup</button>
+        <button type="button" title="Atualizar dados" disabled={busy} on:click={load}>↻</button>
+        <button type="button" class="primary" on:click={() => openForm(active.length || cards.length ? 'entry' : 'account')}>
+          ＋ {active.length || cards.length ? 'Novo lançamento' : 'Cadastrar conta'}
+        </button>
+      </div>
+    {/if}
+  </div>
 
-</div></div>
-<dialog bind:this={dialog} aria-labelledby="dialog-title" on:cancel={(event) => {if (busy) event.preventDefault();}}>
-<form on:submit|preventDefault={save}><h2 id="dialog-title">{editing ? 'Editar lançamento' : { account: 'Nova conta', entry: 'Novo lançamento', transfer: 'Transferir entre contas', edit: 'Editar conta', clear: 'Limpar extrato', delete: 'Excluir conta' }[form]}</h2>
-<fieldset disabled={busy}>
-{#if (form === 'clear' || form === 'delete') && selected}
-<p><strong>{selected.name}</strong> · {affected.length} movimentação(ões) em todos os meses.</p>
-<p>{form === 'clear' ? 'O saldo da conta voltará ao valor inicial de ' + money(selected.opening) + '.' : 'A conta, seu saldo inicial e suas movimentações serão excluídos.'}</p>
-{#if affected.some(e => e.destination)}<p>As transferências vinculadas também sairão do extrato das outras contas e seus saldos serão recalculados.</p>{/if}
-{#if form === 'delete' && cards.some(c => c.account === selected?.id)}<p>Os cartões vinculados passarão a ser independentes e manterão as compras e faturas.</p>{/if}
-<p>Esta ação é permanente.</p>
-{:else if form === 'account' || form === 'edit'}
-<label>Nome da conta<input required maxlength="80" bind:value={name} placeholder="Ex. Conta corrente" /></label>
-<label>Saldo inicial (R$)<input required type="text" inputmode="decimal" placeholder="R$ 0,00" use:currencyInput={{ value: opening, change: v => opening = v, min: -999999999.99, max: 999999999.99 }} /></label>
-{:else}
-{#if form === 'entry'}<label>Tipo<select bind:value={kind}>{#each Object.entries(labels).filter(([key]) => key !== 'transferência' && !(editing && (editing.kind==='fixo' || editing.kind==='variável') && key==='entrada')) as [key,label]}<option value={key}>{label}</option>{/each}</select></label>{/if}
-{#if form==='entry' && kind!=='entrada'}
-<label>Forma de pagamento<select bind:value={paymentMethod}><option value="debit">Conta corrente · débito</option><option value="credit">Crédito · fatura do cartão</option></select></label>
-{/if}
-{#if form==='entry' && kind!=='entrada' && paymentMethod==='credit'}
-<label>Cartão de crédito<select required bind:value={expenseCard}><option disabled value="">Selecione um cartão</option>{#each cards as c}<option value={c.id}>{c.name}</option>{/each}</select></label>
-{#if !cards.length}<small>Cadastre um cartão na seção Cartões e faturas.</small>{/if}
-{:else}<label>{form === 'transfer' ? 'Conta de origem' : 'Conta'}<select bind:value={account}>{#each eligible as a}<option value={a.id}>{a.name}</option>{/each}</select></label>{/if}
-{#if form === 'transfer'}<label>Conta de destino<select bind:value={destination}>{#each eligible.filter(a => a.id !== account) as a}<option value={a.id}>{a.name}</option>{/each}</select></label>
-{/if}
-{#if form==='entry' && paymentMethod==='credit' && kind!=='entrada' && editing}<label>Parcelas<input type="number" required min="1" max="48" bind:value={expenseInstallments}/></label>{/if}
-{#if editing && ((editing.kind==='fixo' || editing.kind==='variável') || editing.card)}<small>A alteração recalcula o débito na conta e as parcelas do cartão. No débito, o valor total será lançado na data informada.</small>{/if}
-{#if form !== 'transfer'}<label>Categoria<input maxlength="60" list="finance-categories" bind:value={category} placeholder="Ex. Alimentação" /></label>{/if}
-<label>Valor (R$)<input required type="text" inputmode="numeric" placeholder="R$ 0,00" use:currencyInput={{ value: amount, change: v => amount = v, min: .01, max: 999999999.99 }} /></label>
-<label>Data<input type="date" max={paymentMethod==='credit'?today:undefined} required bind:value={day} /></label>
-<label>Descrição {form === 'transfer' ? '(opcional)' : ''}<input required={form !== 'transfer'} maxlength="160" bind:value={description} /></label>
-{#if form === 'transfer' && amount && amount > 0}<div class="preview"><b>Saldos após a transferência</b><small>{names.get(account)} · {money((balances.get(account) ?? 0) - Math.round(amount * 100))}</small><small>{names.get(destination)} · {money((balances.get(destination) ?? 0) + Math.round(amount * 100))}</small></div>{/if}
-{/if}
-{#if formError}<p role="alert">{formError}</p>{/if}
-<div class="actions"><button type="button" on:click={() => dialog.close()}>Cancelar</button><button class="primary" class:danger={form === 'clear' || form === 'delete'}>{busy ? 'Salvando…' : form === 'clear' ? 'Limpar extrato' : form === 'delete' ? 'Excluir conta' : form === 'transfer' ? 'Confirmar transferência' : 'Salvar'}</button></div>
-</fieldset></form></dialog>
+  <nav class="section-nav" aria-label="Seções do financeiro">
+    {#each sections as item}
+      <button type="button" aria-current={section === item ? 'page' : undefined} on:click={() => navigate(item)}>
+        {item}
+        {#if item === 'Cartões' && closingAlerts.length}
+          <span class="alert-count" aria-label={closingAlerts.length + ' faturas aguardando pagamento'}>{closingAlerts.length}</span>
+        {/if}
+        {#if item === 'Planejamento' && budgetAlerts.length}
+          <span class="alert-count warn" aria-label={budgetAlerts.length + ' limites em alerta'}>{budgetAlerts.length}</span>
+        {/if}
+      </button>
+    {/each}
+  </nav>
+
+  <div id="finance-content" tabindex="-1">
+    {#if feedback}<p role="status" class="notice">{feedback}</p>{/if}
+    {#if error}<p role="alert" class="error-banner">{error} <button type="button" on:click={load}>Tentar novamente</button></p>{/if}
+    {#if !ready && busy}<p>Carregando painel financeiro…</p>{/if}
+
+    {#if ready}
+      {#if (section === 'Visão geral' || section === 'Movimentações') && (active.length || cards.length)}
+        <section class="smart-bar" aria-label="Lançamento rápido inteligente">
+          <form class="smart-form" on:submit|preventDefault={interpretSmart}>
+            <label class="sr-only" for="smart-entry">Lançamento rápido em linguagem natural</label>
+            <input
+              id="smart-entry"
+              type="text"
+              bind:value={smartText}
+              placeholder='Lançamento inteligente: ex. "ifood 68,50 crédito" ou "mercado 320 em 2x" ou "freela 1500 ontem"'
+              disabled={smartBusy}
+            />
+            <button type="submit" class="primary" disabled={smartBusy || smartText.trim().length < 2}>
+              {smartBusy ? 'Interpretando…' : '✨ Interpretar'}
+            </button>
+          </form>
+          {#if smartError}<small class="error-text" role="alert">{smartError}</small>{/if}
+          {#if smartPreview}
+            <div class="smart-preview">
+              <div>
+                <div class="smart-tags">
+                  <b>{smartPreview.description}</b>
+                  <span class="pill">{smartPreview.category}</span>
+                  <span class="pill">{smartPreview.method === 'credit' ? `Crédito${smartPreview.installments > 1 ? ` · ${smartPreview.installments}x` : ''}` : labels[smartPreview.kind]}</span>
+                  {#if smartPreview.scope === 'profissional'}<span class="pill">Profissional</span>{/if}
+                  {#each smartPreview.tags as t}<span class="pill">#{t}</span>{/each}
+                </div>
+                <small>
+                  Data {smartPreview.day.split('-').reverse().join('/')} ·
+                  {smartPreview.method === 'credit'
+                    ? 'Cartão: ' + (cards.find((c) => c.id === smartPreview?.card)?.name || cards[0]?.name || '—')
+                    : 'Conta: ' + (accounts.find((a) => a.id === smartPreview?.account)?.name || active[0]?.name || '—')}
+                  · via {smartPreview.source === 'gemini' ? 'IA Gemini' : 'interpretador local'}
+                </small>
+              </div>
+              <div class="smart-actions">
+                <strong data-flow={smartPreview.kind === 'entrada' ? 'income' : 'expense'}>
+                  {smartPreview.amount ? money(smartPreview.amount, $hideValues) : 'Valor não detectado'}
+                </strong>
+                {#if smartPreview.amount}
+                  <button type="button" class="primary" disabled={busy} on:click={confirmSmartPreview}>✓ Confirmar</button>
+                {/if}
+                <button type="button" on:click={editSmartInModal}>✎ Ajustar</button>
+                <button type="button" on:click={() => (smartPreview = null)}>✕</button>
+              </div>
+            </div>
+          {/if}
+        </section>
+      {/if}
+
+      {#if closingAlerts.length}
+        <section class="invoice-alerts" aria-labelledby="invoice-alert-title">
+          <h2 id="invoice-alert-title">Faturas para pagar <span class="alert-count">{closingAlerts.length}</span></h2>
+          <p role="status">{closingAlerts.length === 1 ? 'Uma fatura fechada aguarda pagamento.' : closingAlerts.length + ' faturas fechadas aguardam pagamento.'}</p>
+          {#each closingAlerts as invoice (invoice.id)}
+            <div class="invoice-alert">
+              <div>
+                <strong>{cards.find((card) => card.id === invoice.card)?.name || 'Cartão de crédito'} · {invoiceReminder(invoice, today)}</strong>
+                <small>Fechamento {invoice.closing.split('-').reverse().join('/')} · Vencimento {invoice.due.split('-').reverse().join('/')}</small>
+              </div>
+              <strong data-flow="expense">{money(invoice.amount, $hideValues)}</strong>
+              <button type="button" disabled={busy} on:click={() => payFromAlert(invoice)}>{active.length ? 'Registrar pagamento' : 'Ver fatura'}</button>
+            </div>
+          {/each}
+        </section>
+      {/if}
+
+      {#if section === 'Visão geral'}
+        {#if !accounts.length && !cards.length}
+          <section class="welcome">
+            <div>
+              <h2>Seu controle financeiro começa aqui</h2>
+              <p>Cadastre suas contas (corrente, reserva, investimentos) e informe o saldo atual para acompanhar seu patrimônio e fluxo de caixa.</p>
+            </div>
+            <button type="button" class="primary" on:click={() => openForm('account')}>Adicionar minha conta</button>
+          </section>
+        {/if}
+
+        {#if pendingQuotes.length > 0}
+          <section class="bridge-banner">
+            <div>
+              <b>{pendingQuotes.length} orçamento(s) aprovados/concluídos aguardando lançamento no financeiro</b>
+              <small>Total em propostas comerciais ainda não vinculadas ao seu fluxo: {money(pendingQuotes.reduce((s, q) => s + Math.round(q.valor_total * 100), 0), $hideValues)}.</small>
+            </div>
+            <a href="/historico?status=aprovado" class="bridge-link">Abrir orçamentos →</a>
+          </section>
+        {/if}
+
+        {#if budgetAlerts.length > 0}
+          <section class="budget-alerts" aria-label="Alertas de orçamento">
+            {#each budgetAlerts as b (b.id)}
+              <button type="button" class="budget-pill" class:over={b.pct >= 100} on:click={() => { filterCategory = b.category; rangePreset = 'month'; void navigate('Movimentações', 'statement'); }}>
+                <span>{b.pct >= 100 ? '⚠ Limite estourado' : '⚡ Atenção'}: <b>{b.category}</b></span>
+                <span>{b.pct}% ({money(b.spent, $hideValues)} / {money(b.amount, $hideValues)}) →</span>
+              </button>
+            {/each}
+          </section>
+        {/if}
+
+        <div class="basis-bar">
+          <small>Critério de gastos no cartão:</small>
+          <div class="segmented" role="group" aria-label="Critério de contabilização de compras no cartão">
+            <button type="button" aria-pressed={expenseBasis === 'installments'} on:click={() => setBasis('installments')}>Parcelas no mês</button>
+            <button type="button" aria-pressed={expenseBasis === 'purchase'} on:click={() => setBasis('purchase')}>Data da compra</button>
+          </div>
+        </div>
+
+        <div class="metrics">
+          <article class="balance">
+            <p>Saldo em contas ativas</p>
+            <strong>{money(position.totalActiveBalance, $hideValues)}</strong>
+            <small>
+              Livre: {money(position.liquidBalance, $hideValues)}
+              {#if position.reserveBalance > 0} · Reservas: {money(position.reserveBalance, $hideValues)}{/if}
+            </small>
+            <small class="networth-line">Patrimônio líquido: <b>{money(position.netWorth, $hideValues)}</b></small>
+          </article>
+          <article>
+            <p><i class="income-icon">↙</i> Entradas</p>
+            <strong data-flow="income">{money(totals.entrada, $hideValues)}</strong>
+            <small>Recebimentos de {period.split('-').reverse().join('/')}</small>
+          </article>
+          <article>
+            <p><i class="expense-icon">↗</i> Gastos</p>
+            <strong data-flow="expense">{money(expenses, $hideValues)}</strong>
+            <small>{expenseBasis === 'installments' ? 'Por competência da parcela' : 'Pela data total da compra'}</small>
+          </article>
+          <article>
+            <p><i class="purple">≈</i> Resultado mensal</p>
+            <strong data-flow={netResult < 0 ? 'expense' : netResult > 0 ? 'income' : 'neutral'}>{money(netResult, $hideValues)}</strong>
+            <small>{savingsRate !== null ? `Taxa de poupança: ${savingsRate}% da renda` : 'Entradas menos gastos'}</small>
+          </article>
+        </div>
+
+        <section class="panel free-cash" aria-labelledby="free-cash-title">
+          <div class="head">
+            <div>
+              <p class="over">Decisão rápida · quanto posso gastar?</p>
+              <h2 id="free-cash-title">Saldo livre projetado até o fim de {period.split('-').reverse().join('/')}</h2>
+            </div>
+            <strong class="free-total" data-flow={position.projectedFreeBalance < 0 ? 'expense' : 'income'}>
+              {money(position.projectedFreeBalance, $hideValues)}
+            </strong>
+          </div>
+          <div class="formula-grid">
+            <div><small>Contas líquidas</small><b>{money(position.liquidBalance, $hideValues)}</b></div>
+            <div><small>+ A receber no mês</small><b data-flow="income">{money(position.pendingIncomeMonth, $hideValues)}</b></div>
+            <div><small>− A pagar (débito)</small><b data-flow="expense">{money(position.pendingDebitExpensesMonth, $hideValues)}</b></div>
+            <div><small>− Faturas do mês</small><b data-flow="expense">{money(position.unpaidInvoicesMonth, $hideValues)}</b></div>
+          </div>
+        </section>
+
+        <div class="quick-actions">
+          <button type="button" data-flow="expense" on:click={() => quickEntry('variável')}><span>↗</span> Registrar gasto</button>
+          <button type="button" data-flow="income" on:click={() => quickEntry('entrada')}><span>↙</span> Registrar entrada</button>
+          <button type="button" disabled={active.length < 2} on:click={() => openForm('transfer')}><span>⇄</span> Transferir</button>
+          <button type="button" on:click={() => { planningTab = 'Agenda'; void navigate('Planejamento'); }}><span>◷</span> Planejar o mês</button>
+        </div>
+
+        <div class="analysis-grid">
+          <section class="panel">
+            <div class="head">
+              <div><p class="over">Últimos seis meses (mesmo critério dos cards)</p><h2>Fluxo de caixa</h2></div>
+              <div class="legend"><span>● Entradas</span><span>● Saídas</span></div>
+            </div>
+            <div class="chart">
+              {#each chart as m}
+                <button
+                  type="button"
+                  class="column"
+                  aria-label={m.key + ', entradas ' + money(m.income) + ', saídas ' + money(m.expenses)}
+                  aria-pressed={month === m.key}
+                  title={money(m.income, $hideValues) + ' em entradas · ' + money(m.expenses, $hideValues) + ' em saídas'}
+                  on:click={() => (month = m.key)}
+                >
+                  <span class="bars"><i style:height={(m.income / peak) * 100 + '%'}></i><i style:height={(m.expenses / peak) * 100 + '%'}></i></span>
+                  <b>{m.label}</b>
+                </button>
+              {/each}
+            </div>
+            {#if !chart.some((m) => m.income || m.expenses)}
+              <small>Os lançamentos aparecerão no gráfico assim que forem registrados.</small>
+            {/if}
+
+            <div class="fixed-var-box">
+              <p class="over">Estrutura dos gastos</p>
+              {#each ['fixo', 'variável'] as k}
+                {@const value = k === 'fixo' ? totals.fixo : totals.variável}
+                {@const pct = expenses ? Math.round((value / expenses) * 100) : 0}
+                <div class="split"><span>{k === 'fixo' ? 'Fixos' : 'Variáveis'} ({pct}%)</span><b data-flow="expense">{money(value, $hideValues)}</b></div>
+                <div class="track"><i class:variable={k === 'variável'} style:width={(expenses ? (value / expenses) * 100 : 0) + '%'}></i></div>
+              {/each}
+            </div>
+          </section>
+
+          <section class="panel">
+            <div class="head">
+              <div><p class="over">Raio-X do mês vs. mês anterior</p><h2>Gastos por categoria</h2></div>
+            </div>
+            {#if categories.length}
+              <div class="donut-layout">
+                <svg class="donut" viewBox="0 0 140 140" role="img" aria-label="Distribuição de gastos por categoria">
+                  <circle cx="70" cy="70" r="52" fill="none" stroke="var(--line)" stroke-width="18" />
+                  {#each donutSegments as seg}
+                    <circle
+                      cx="70"
+                      cy="70"
+                      r="52"
+                      fill="none"
+                      stroke={seg.color}
+                      stroke-width="18"
+                      stroke-dasharray={seg.dasharray}
+                      stroke-dashoffset={seg.dashoffset}
+                      transform="rotate(-90 70 70)"
+                    />
+                  {/each}
+                  <text x="70" y="67" text-anchor="middle" class="donut-label">Total</text>
+                  <text x="70" y="83" text-anchor="middle" class="donut-val">{$hideValues ? '••••' : Math.round(expenses / 100).toLocaleString('pt-BR')}</text>
+                </svg>
+                <div class="cat-list">
+                  {#each categories.slice(0, 7) as item (item.category)}
+                    <button
+                      type="button"
+                      class="cat-row"
+                      on:click={() => {
+                        filterCategory = item.category;
+                        rangePreset = 'month';
+                        void navigate('Movimentações', 'statement');
+                      }}
+                    >
+                      <span class="cat-name"><i class="dot" style:background={item.color}></i>{item.category} <small>({Math.round(item.share)}%)</small></span>
+                      <span class="cat-right">
+                        <b>{money(item.amount, $hideValues)}</b>
+                        {#if item.deltaPct !== null}
+                          <small class="delta" data-flow={item.deltaPct > 0 ? 'expense' : 'income'}>
+                            {item.deltaPct > 0 ? `+${item.deltaPct}%` : `${item.deltaPct}%`}
+                          </small>
+                        {:else}
+                          <small class="delta">Novo</small>
+                        {/if}
+                      </span>
+                    </button>
+                  {/each}
+                </div>
+              </div>
+            {:else}
+              <div class="empty">Nenhum gasto registrado neste mês para montar o raio-X.</div>
+            {/if}
+          </section>
+        </div>
+
+        <div class="bottom-grid">
+          <section class="panel upcoming">
+            <div class="head">
+              <div><p class="over">Acompanhe de perto</p><h2>Próximos compromissos</h2></div>
+              <button type="button" on:click={() => { planningTab = 'Agenda'; void navigate('Planejamento'); }}>Abrir agenda →</button>
+            </div>
+            {#each upcoming as item}
+              <button type="button" class="due-row" on:click={() => { if (item.target === 'Planejamento') planningTab = 'Agenda'; void navigate(item.target); }}>
+                <span>
+                  <b>{item.name}</b>
+                  <small>{item.day.split('-').reverse().join('/')} · {item.estimated && item.flow === 'income' ? 'Recebimento previsto' : item.day < today ? 'Em atraso' : 'Pendente'}</small>
+                </span>
+                <strong data-flow={item.flow}>{item.flow === 'income' ? '+' : '−'} {money(item.amount, $hideValues)} →</strong>
+              </button>
+            {:else}
+              <div class="empty">Tudo em dia. Seus próximos agendamentos e faturas aparecerão aqui.</div>
+            {/each}
+          </section>
+
+          <section class="panel">
+            <div class="head">
+              <div><p class="over">Construção de patrimônio</p><h2>Metas e caixinhas</h2></div>
+              <button type="button" on:click={() => { planningTab = 'Metas'; void navigate('Planejamento'); }}>Gerenciar →</button>
+            </div>
+            {#each goals.filter((g) => !g.archived).slice(0, 4) as g (g.id)}
+              {@const pct = g.target > 0 ? Math.min(100, Math.round((g.current / g.target) * 100)) : 0}
+              <div class="goal-mini">
+                <div class="split"><b>{g.name}</b><span>{pct}% · {money(g.current, $hideValues)} / {money(g.target, $hideValues)}</span></div>
+                <div class="track"><i class="goal-bar" style:width={pct + '%'}></i></div>
+              </div>
+            {:else}
+              <div class="empty">Crie sua reserva de emergência ou metas financeiras em Planejamento → Metas.</div>
+            {/each}
+          </section>
+        </div>
+      {/if}
+
+      {#if section === 'Contas'}
+        <Accounts
+          {accounts}
+          {cards}
+          {invoices}
+          {balances}
+          {busy}
+          {today}
+          {load}
+          create={() => openForm('account')}
+          transfer={() => openForm('transfer')}
+          manage={(action, a) => (action === 'archive' ? archive(a) : openForm(action, a))}
+          statement={(a) => {
+            filterAccount = a.id;
+            filterKind = '';
+            filterCategory = '';
+            search = '';
+            void navigate('Movimentações', 'statement');
+          }}
+          spend={async (a) => {
+            await openForm('entry');
+            account = a.id;
+            kind = 'variável';
+          }}
+          credit={(a, c) => {
+            creditAccount = a.id;
+            selectedCard = c.id;
+            void navigate('Cartões', 'credit');
+          }}
+        />
+      {/if}
+
+      {#if section === 'Cartões'}
+        <Cards
+          bind:this={cardsPanel}
+          bind:selectedAccount={creditAccount}
+          bind:selectedCard
+          {cards}
+          {purchases}
+          {invoices}
+          {accounts}
+          {load}
+          {today}
+          editPurchase={(p) => openForm('entry', undefined, { ...p, account: p.card })}
+        />
+      {/if}
+
+      {#if section === 'Planejamento'}
+        <Planning
+          {cards}
+          {accounts}
+          {entries}
+          {purchases}
+          {goals}
+          {rules}
+          budgetEntries={activity.filter((e) => !e.invoice)}
+          {plans}
+          {budgets}
+          {period}
+          {today}
+          {load}
+          initialTab={planningTab}
+          balance={position.liquidBalance}
+          inspect={(c) => {
+            filterCategory = c;
+            filterAccount = '';
+            filterKind = '';
+            search = '';
+            rangePreset = 'month';
+            void navigate('Movimentações', 'statement');
+          }}
+        />
+      {/if}
+
+      {#if section === 'Movimentações'}
+        <section class="panel" id="statement" tabindex="-1">
+          <div class="head">
+            <div>
+              <p class="over">Extrato inteligente · {statementPeriodTitle()}</p>
+              <h2>Movimentações</h2>
+            </div>
+            <div class="actions">
+              <button type="button" disabled={!statement.length} on:click={() => exportStatementCsv(statement, names)}>⬇ CSV</button>
+              <button type="button" disabled={!statement.length} on:click={() => exportStatementPdf(statement, names, statementPeriodTitle(), statementTotals)}>⬇ PDF</button>
+            </div>
+          </div>
+
+          <search>
+            <div class="range-pills" role="group" aria-label="Período do extrato">
+              {#each [['month', 'Mês selecionado'], ['30d', '30 dias'], ['90d', '90 dias'], ['year', 'Este ano'], ['all', 'Tudo'], ['custom', 'Personalizado']] as [key, label]}
+                <button type="button" aria-pressed={rangePreset === key} on:click={() => (rangePreset = key as RangePreset)}>{label}</button>
+              {/each}
+            </div>
+            {#if rangePreset === 'custom'}
+              <div class="custom-dates">
+                <label>De<input type="date" bind:value={customStart} /></label>
+                <label>Até<input type="date" bind:value={customEnd} /></label>
+              </div>
+            {/if}
+
+            <div class="filters">
+              <input aria-label="Buscar por descrição, categoria, tag ou nota" placeholder="Buscar descrição, nota ou tag…" type="search" bind:value={search} />
+              <select aria-label="Filtrar por conta ou cartão" bind:value={filterAccount}>
+                <option value="">Todas as contas/cartões</option>
+                {#each accounts as a}<option value={a.id}>Conta · {a.name}</option>{/each}
+                {#each cards as c}<option value={c.id}>Cartão · {c.name}</option>{/each}
+              </select>
+              <select aria-label="Filtrar por categoria" bind:value={filterCategory}>
+                <option value="">Todas as categorias</option>
+                {#each categoryOptions as c}<option value={c}>{c}</option>{/each}
+              </select>
+              <select aria-label="Filtrar por tipo" bind:value={filterKind}>
+                <option value="">Todos os tipos</option>
+                {#each Object.entries(labels) as [key, label]}<option value={key}>{label}</option>{/each}
+              </select>
+              <select aria-label="Filtrar por meio de pagamento" bind:value={filterMethod}>
+                <option value="">Todos os meios</option>
+                <option value="debit">Débito / Conta</option>
+                <option value="credit">Crédito / Cartão</option>
+                <option value="invoice">Pagamento de fatura</option>
+              </select>
+              <select aria-label="Filtrar por escopo" bind:value={filterScope}>
+                <option value="">Pessoal e Profissional</option>
+                <option value="pessoal">Pessoal</option>
+                <option value="profissional">Profissional</option>
+              </select>
+              {#if allTags.length}
+                <select aria-label="Filtrar por tag" bind:value={filterTag}>
+                  <option value="">Todas as tags</option>
+                  {#each allTags as t}<option value={t}>#{t}</option>{/each}
+                </select>
+              {/if}
+            </div>
+          </search>
+
+          <div class="statement-summary">
+            <div><small>Registros</small><b>{statement.length}</b></div>
+            <div><small>Entradas filtradas</small><b data-flow="income">+ {money(statementTotals.income, $hideValues)}</b></div>
+            <div><small>Saídas filtradas</small><b data-flow="expense">− {money(statementTotals.expenses, $hideValues)}</b></div>
+            <div><small>Saldo do filtro</small><b data-flow={statementTotals.net < 0 ? 'expense' : 'income'}>{money(statementTotals.net, $hideValues)}</b></div>
+            {#if statement.some((e) => !e.invoice)}
+              <button type="button" class="mini" on:click={toggleSelectAll}>
+                {selectedKeys.size > 0 && statement.filter((e) => !e.invoice).every((e) => selectedKeys.has(entryUniqueKey(e))) ? 'Desmarcar todos' : 'Selecionar todos'}
+              </button>
+            {/if}
+          </div>
+
+          {#if selectedKeys.size > 0}
+            <div class="bulk-bar" role="region" aria-label="Ações em lote">
+              <b>{selectedKeys.size} selecionado(s)</b>
+              <input list="finance-categories" placeholder="Nova categoria" bind:value={bulkCategory} />
+              <select bind:value={bulkKind}>
+                <option value="">Manter tipo</option>
+                <option value="variável">Variável</option>
+                <option value="fixo">Fixo</option>
+              </select>
+              <select bind:value={bulkScope}>
+                <option value="">Manter escopo</option>
+                <option value="pessoal">Pessoal</option>
+                <option value="profissional">Profissional</option>
+              </select>
+              <input placeholder="+ Tag" bind:value={bulkTag} />
+              <button type="button" class="primary" disabled={busy || (!bulkCategory.trim() && !bulkKind && !bulkScope && !bulkTag.trim())} on:click={() => runBulk('update')}>Aplicar</button>
+              <button type="button" class="danger" disabled={busy} on:click={() => runBulk('delete')}>🗑 Excluir</button>
+              <button type="button" on:click={() => (selectedKeys = new Set())}>Cancelar</button>
+            </div>
+          {/if}
+
+          {#each groupedStatement as group (group.day)}
+            <div class="day-group">
+              <div class="day-header">
+                <b>{group.day.split('-').reverse().join('/')}</b>
+                <small data-flow={group.net < 0 ? 'expense' : group.net > 0 ? 'income' : 'neutral'}>
+                  Subtotal do dia: {group.net >= 0 ? '+' : '−'} {money(Math.abs(group.net), $hideValues)}
+                </small>
+              </div>
+              {#each group.items as e (entryUniqueKey(e) + '-' + (e.installmentNumber || 0))}
+                <div class="row">
+                  <div class="row-left">
+                    {#if !e.invoice}
+                      <input
+                        type="checkbox"
+                        aria-label={'Selecionar ' + e.description}
+                        checked={selectedKeys.has(entryUniqueKey(e))}
+                        on:change={() => toggleSelect(e)}
+                      />
+                    {/if}
+                    <div>
+                      <div class="row-title">
+                        {#if e.invoice}
+                          <b>{e.description}</b>
+                        {:else}
+                          <button type="button" class="link-btn" aria-label={'Editar ' + e.description} on:click={() => openForm(e.kind === 'transferência' ? 'transfer' : 'entry', undefined, e)}>
+                            {e.description}
+                            {#if e.installments && e.installments > 1}
+                              <span class="pill">{e.installmentNumber ? `${e.installmentNumber}/${e.installments}` : `${e.installments}x`}</span>
+                            {/if}
+                            ✎
+                          </button>
+                        {/if}
+                        {#if e.scope === 'profissional'}<span class="pill scope-pro">Profissional</span>{/if}
+                        {#each e.tags || [] as t}<span class="pill">#{t}</span>{/each}
+                      </div>
+                      <small>
+                        {names.get(e.account)}{e.destination ? ' → ' + names.get(e.destination) : ''} ·
+                        {e.card ? 'Crédito' : e.invoice ? 'Pagamento de fatura' : labels[e.kind]} ·
+                        {e.category || 'Sem categoria'}
+                        {#if e.notes} · “{e.notes}”{/if}
+                      </small>
+                    </div>
+                  </div>
+                  <div class="row-right">
+                    <strong data-flow={e.kind === 'transferência' ? 'neutral' : e.kind === 'entrada' ? 'income' : 'expense'}>
+                      {e.kind === 'transferência' ? (filterAccount ? (filterAccount === e.account ? '−' : '+') : '⇄') : e.kind === 'entrada' ? '+' : '−'}
+                      {money(e.amount, $hideValues)}
+                    </strong>
+                    {#if !e.invoice}
+                      <button type="button" class="mini danger-ghost" title="Excluir lançamento" aria-label={'Excluir ' + e.description} on:click={() => openForm('delete_entry', undefined, e)}>🗑</button>
+                    {/if}
+                  </div>
+                </div>
+              {/each}
+            </div>
+          {:else}
+            <div class="empty">
+              {activity.length ? 'Nenhuma movimentação corresponde aos filtros.' : 'Nenhuma movimentação registrada ainda.'}
+              {#if search || filterAccount || filterKind || filterCategory || filterMethod || filterScope || filterTag || rangePreset !== 'month'}
+                <button type="button" on:click={clearStatementFilters}>Limpar filtros</button>
+              {/if}
+            </div>
+          {/each}
+        </section>
+      {/if}
+    {/if}
+  </div>
+</div>
+
+<dialog bind:this={dialog} aria-labelledby="dialog-title" on:cancel={(event) => { if (busy) event.preventDefault(); }}>
+  <form on:submit|preventDefault={save}>
+    <h2 id="dialog-title">
+      {form === 'delete_entry'
+        ? 'Excluir lançamento'
+        : editing
+          ? 'Editar lançamento'
+          : {
+              account: 'Nova conta',
+              entry: 'Novo lançamento',
+              transfer: 'Transferir entre contas',
+              edit: 'Editar conta',
+              clear: 'Limpar extrato',
+              delete: 'Excluir conta',
+            }[form]}
+    </h2>
+    <fieldset disabled={busy}>
+      {#if form === 'delete_entry' && deletingEntry}
+        <p>Excluir <strong>{deletingEntry.description}</strong> ({money(deletingEntry.originalAmount ?? deletingEntry.amount)})?</p>
+        <small>
+          {deletingEntry.card
+            ? 'Todas as parcelas serão removidas das faturas abertas e o limite será liberado. Compras com fatura já paga não podem ser excluídas.'
+            : 'O saldo da conta será recalculado automaticamente. Se veio de um agendamento, ele voltará para pendente.'}
+        </small>
+      {:else if (form === 'clear' || form === 'delete') && selected}
+        <p><strong>{selected.name}</strong> · {affected.length} movimentação(ões) em todos os meses.</p>
+        <p>{form === 'clear' ? 'O saldo da conta voltará ao valor inicial de ' + money(selected.opening) + '.' : 'A conta, seu saldo inicial e suas movimentações serão excluídos.'}</p>
+        {#if affected.some((e) => e.destination)}<p>As transferências vinculadas também sairão do extrato das outras contas e seus saldos serão recalculados.</p>{/if}
+        {#if form === 'delete' && cards.some((c) => c.account === selected?.id)}<p>Os cartões vinculados passarão a ser independentes e manterão as compras e faturas.</p>{/if}
+        <p>Esta ação é permanente.</p>
+      {:else if form === 'account' || form === 'edit'}
+        <label>Nome da conta<input required maxlength="80" bind:value={name} placeholder="Ex. Nubank, Reserva, Carteira" /></label>
+        <label>
+          Tipo da conta
+          <select bind:value={accountType}>
+            {#each Object.entries(accountTypeLabels) as [key, label]}
+              <option value={key}>{label}</option>
+            {/each}
+          </select>
+        </label>
+        <small>Contas do tipo Reserva ou Investimentos entram no Patrimônio Líquido sem inflar o "saldo livre para gastar".</small>
+        <label>Saldo inicial (R$)<input required type="text" inputmode="decimal" placeholder="R$ 0,00" use:currencyInput={{ value: opening, change: (v) => (opening = v), min: -999999999.99, max: 999999999.99 }} /></label>
+      {:else}
+        {#if form === 'entry'}
+          <label>
+            Tipo
+            <select bind:value={kind}>
+              {#each Object.entries(labels).filter(([key]) => key !== 'transferência' && !(editing && (editing.kind === 'fixo' || editing.kind === 'variável') && key === 'entrada')) as [key, label]}
+                <option value={key}>{label}</option>
+              {/each}
+            </select>
+          </label>
+        {/if}
+        {#if form === 'entry' && kind !== 'entrada'}
+          <label>
+            Forma de pagamento
+            <select bind:value={paymentMethod}>
+              <option value="debit">Conta corrente · débito / Pix</option>
+              <option value="credit">Crédito · fatura do cartão</option>
+            </select>
+          </label>
+        {/if}
+        {#if form === 'entry' && kind !== 'entrada' && paymentMethod === 'credit'}
+          <label>
+            Cartão de crédito
+            <select required bind:value={expenseCard}>
+              <option disabled value="">Selecione um cartão</option>
+              {#each cards as c}<option value={c.id}>{c.name}</option>{/each}
+            </select>
+          </label>
+          {#if !cards.length}<small>Cadastre um cartão na seção Cartões.</small>{/if}
+          <label>Parcelas mensais<input type="number" required min="1" max="48" bind:value={expenseInstallments} /></label>
+        {:else}
+          <label>
+            {form === 'transfer' ? 'Conta de origem' : 'Conta'}
+            <select bind:value={account}>{#each eligible as a}<option value={a.id}>{a.name}</option>{/each}</select>
+          </label>
+        {/if}
+        {#if form === 'transfer'}
+          <label>
+            Conta de destino
+            <select bind:value={destination}>{#each eligible.filter((a) => a.id !== account) as a}<option value={a.id}>{a.name}</option>{/each}</select>
+          </label>
+        {/if}
+        {#if editing && ((editing.kind === 'fixo' || editing.kind === 'variável') || editing.card)}
+          <small>A alteração recalcula o débito na conta e as parcelas do cartão.</small>
+        {/if}
+        {#if form !== 'transfer'}
+          <label>Categoria<input maxlength="60" list="finance-categories" bind:value={category} placeholder="Ex. Alimentação" /></label>
+        {/if}
+        <label>Valor (R$)<input required type="text" inputmode="numeric" placeholder="R$ 0,00" use:currencyInput={{ value: amount, change: (v) => (amount = v), min: .01, max: 999999999.99 }} /></label>
+        <label>Data<input type="date" max={paymentMethod === 'credit' ? today : undefined} required bind:value={day} /></label>
+        <label>Descrição {form === 'transfer' ? '(opcional)' : ''}<input required={form !== 'transfer'} maxlength="160" bind:value={description} /></label>
+        {#if form !== 'transfer'}
+          <div class="two-col">
+            <label>
+              Escopo
+              <select bind:value={scope}>
+                <option value="pessoal">Pessoal</option>
+                <option value="profissional">Profissional</option>
+              </select>
+            </label>
+            <label>Tags (vírgula)<input maxlength="120" bind:value={tagsInput} placeholder="viagem, trabalho" /></label>
+          </div>
+          <label>Observações (opcional)<input maxlength="500" bind:value={notes} placeholder="Anotação, nº nota, cliente…" /></label>
+        {/if}
+        {#if form === 'transfer' && amount && amount > 0}
+          <div class="preview">
+            <b>Saldos após a transferência</b>
+            <small>{names.get(account)} · {money((balances.get(account) ?? 0) - Math.round(amount * 100))}</small>
+            <small>{names.get(destination)} · {money((balances.get(destination) ?? 0) + Math.round(amount * 100))}</small>
+          </div>
+        {/if}
+      {/if}
+      {#if formError}<p role="alert">{formError}</p>{/if}
+      <div class="actions">
+        {#if editing && form !== 'delete_entry'}
+          <button type="button" class="danger-ghost" on:click={() => openForm('delete_entry', undefined, editing)}>🗑 Excluir</button>
+        {/if}
+        <div class="actions-right">
+          <!-- svelte-ignore a11y_autofocus -->
+          <button type="button" autofocus={form === 'clear' || form === 'delete' || form === 'delete_entry'} on:click={() => dialog.close()}>Cancelar</button>
+          <button type="submit" class="primary" class:danger={form === 'clear' || form === 'delete' || form === 'delete_entry'}>
+            {busy
+              ? 'Salvando…'
+              : form === 'clear'
+                ? 'Limpar extrato'
+                : form === 'delete'
+                  ? 'Excluir conta'
+                  : form === 'delete_entry'
+                    ? 'Confirmar exclusão'
+                    : form === 'transfer'
+                      ? 'Confirmar transferência'
+                      : 'Salvar'}
+          </button>
+        </div>
+      </div>
+    </fieldset>
+  </form>
+</dialog>
+
 <style>
-  .alert-count {display:inline-grid;place-items:center;min-width:1.35rem;padding:.1rem .35rem;margin-left:.4rem;border-radius:99px;font-size:.75rem;background:var(--finance-expense-soft);color:var(--finance-expense)}
-  .invoice-alerts {border:1px solid var(--line);border-left:4px solid var(--finance-expense-chart);background:var(--card);border-radius:14px;padding:1.25rem;margin-bottom:1.5rem}
-  .invoice-alerts h2 {font-size:1rem}.invoice-alerts>p {font-size:.85rem;color:var(--muted);margin:.3rem 0 .8rem}
-  .invoice-alert {display:flex;align-items:center;gap:1rem;flex-wrap:wrap;border-top:1px solid var(--line);padding:.85rem 0}.invoice-alert>div {flex:1;min-width:min(100%,240px)}.invoice-alert>div>strong {font-size:.9rem}.invoice-alert small {margin-top:.3rem}
+  .alert-count { display: inline-grid; place-items: center; min-width: 1.35rem; padding: .1rem .35rem; margin-left: .4rem; border-radius: 99px; font-size: .72rem; background: var(--finance-expense-soft); color: var(--finance-expense); }
+  .alert-count.warn { background: #fef3c7; color: #92400e; }
+  .invoice-alerts { border: 1px solid var(--line); border-left: 4px solid var(--finance-expense-chart); background: var(--card); border-radius: 14px; padding: 1.2rem; margin-bottom: 1.25rem; }
+  .invoice-alerts h2 { font-size: 1rem; }
+  .invoice-alerts > p { font-size: .85rem; color: var(--muted); margin: .3rem 0 .8rem; }
+  .invoice-alert { display: flex; align-items: center; gap: 1rem; flex-wrap: wrap; border-top: 1px solid var(--line); padding: .85rem 0; }
+  .invoice-alert > div { flex: 1; min-width: min(100%, 240px); }
 
-  .finance-app {--card:#fff;--line:#e0e5ed;--soft:#f6f7fb;--muted:#5e6b80}
-  .page-heading {padding-bottom:1.5rem}
-  .section-nav {display:flex;gap:.3rem;overflow:auto;border-bottom:1px solid var(--line);margin-bottom:1.5rem}
-  .section-nav button {white-space:nowrap;border:0;border-radius:0;padding:1rem;background:transparent;color:var(--muted)}
-  .section-nav button[aria-current=page] {color:#6250c9;border-bottom:3px solid #7560db}
-  .notice {background:var(--soft);border-left:3px solid #368b70;border-radius:8px;padding:1rem;margin-bottom:1rem}
-  .welcome {display:flex;align-items:center;justify-content:space-between;gap:1rem;flex-wrap:wrap;padding:1.5rem;background:var(--soft);border-radius:16px}
-  .welcome p {max-width:38rem;margin-top:.5rem;color:var(--muted)}
-  .quick-actions {display:grid;grid-template-columns:repeat(4,1fr);gap:.75rem;margin:1.5rem 0}
-  .quick-actions button {display:flex;align-items:center;gap:.75rem;padding:1rem;text-align:left}
-  .quick-actions span {display:grid;place-items:center;border-radius:10px;background:var(--soft);width:2rem;height:2rem;font-size:1.2rem}
-  .due-row {display:flex;align-items:center;justify-content:space-between;gap:1rem;width:100%;text-align:left;border:0;border-top:1px solid var(--line);border-radius:0;padding:1rem 0}
-  .upcoming .head {margin-bottom:1rem}
-  .row>div>button {border:0;background:transparent;text-align:left;padding:.25rem 0;font-size:1rem}
-  :global(html.dark) .finance-app {--card:#172032;--line:#354158;--soft:#202b40;--muted:#b6c3d9}
-  @media(max-width:640px) {.quick-actions {grid-template-columns:1fr 1fr}.page-heading .actions {width:100%}.section-nav {margin-inline:-1rem;padding-inline:.5rem}.section-nav button {padding:.85rem .65rem}.metrics {gap:.6rem}}
+  .finance-app { --card: #fff; --line: #e0e5ed; --soft: #f6f7fb; --muted: #5e6b80; }
+  .page-heading { padding-bottom: 1.25rem; }
+  .month-nav { display: inline-flex; align-items: center; gap: .3rem; }
+  .section-nav { display: flex; gap: .3rem; overflow-x: auto; border-bottom: 1px solid var(--line); margin-bottom: 1.25rem; }
+  .section-nav button { white-space: nowrap; border: 0; border-radius: 0; padding: .95rem 1rem; background: transparent; color: var(--muted); position: relative; }
+  .section-nav button[aria-current=page] { color: #6250c9; }
+  .section-nav button[aria-current=page]::after { content: ''; position: absolute; inset: auto 0 0; border-block-end: 3px solid #7560db; }
 
+  .notice { background: var(--soft); border-left: 3px solid #368b70; border-radius: 8px; padding: .9rem 1rem; margin-bottom: 1rem; }
+  .error-banner { background: var(--finance-expense-soft); color: var(--finance-expense); border-radius: 10px; padding: .9rem 1rem; margin-bottom: 1rem; display: flex; align-items: center; justify-content: space-between; gap: .75rem; }
+  .error-text { color: var(--finance-expense); margin-top: .4rem; }
 
-  button.danger {background:#a42137;color:white;border-color:#a42137}
-  .head,.actions,.split,.row,.legend {display:flex;align-items:center;justify-content:space-between;gap:.75rem;flex-wrap:wrap}
-  h1 {font-size:clamp(2rem,4vw,3rem);font-weight:800;letter-spacing:-.055em;line-height:1.15}
-  h2 {font-weight:750;font-size:1.3rem;letter-spacing:-.035em}
-  .over {color:#616697;font-size:.68rem;font-weight:750;text-transform:uppercase;letter-spacing:.13em;margin-bottom:.35rem}
-  .metrics,.analysis-grid,.filters {display:grid;gap:1rem;margin-top:1.25rem}
-  .metrics {grid-template-columns:repeat(auto-fit,minmax(min(100%,215px),1fr))}
-  .metrics article,.panel,dialog {background:var(--card,#fff);border:1px solid var(--line,#dce1ec);border-radius:18px;padding:clamp(1rem,2vw,1.55rem)}
-  .metrics article {display:grid;gap:.65rem;align-content:space-between;min-height:145px}
-  .metrics p {font-weight:650;font-size:.9rem}.metrics strong {font-size:clamp(1.4rem,2.2vw,2rem);letter-spacing:-.05em}
-  .metrics .balance {background:linear-gradient(120deg,#272557,#463da1);color:white;border:0}.balance small {color:#dbdafa}
-  small {display:block;color:var(--muted,#56647c);font-size:.78rem}
-  .panel {margin-top:1rem;min-width:0}.analysis-grid .panel {margin:0}
-  .income-icon,.expense-icon,.purple {display:inline-grid;place-items:center;width:1.6rem;height:1.6rem;border-radius:.6rem;font-style:normal;margin-right:.25rem}
-  .income-icon {background:var(--finance-income-soft);color:var(--finance-income)}.expense-icon {background:var(--finance-expense-soft);color:var(--finance-expense)}.purple {background:#ece8ff;color:#523b91}
-  button,input,select {background:var(--card,#fff);color:inherit;border:1px solid var(--line,#cbd3df);border-radius:9px;padding:.57rem .8rem;font-size:.85rem}
-  button {font-weight:650}button:hover:not(:disabled),button[aria-pressed=true] {border-color:#7771d9}button:disabled {opacity:.48;cursor:not-allowed}
-  .primary {background:#4940bb;color:white;border-color:#4940bb}
-  .chart {display:flex;height:132px;gap:6px;margin:1rem 0 .5rem;background:repeating-linear-gradient(to top,transparent 0 31px,var(--line,#e5e8ef) 32px)}
-  .column {display:flex;flex:1;min-width:0;flex-direction:column;align-items:center;background:transparent;padding:0;border:1px solid transparent}
-  .column b {font-size:.72rem}.bars {display:flex;align-items:flex-end;justify-content:center;flex:1;width:100%;gap:3px}.bars i {width:23%;max-width:16px;background:var(--finance-income-chart);border-radius:4px 4px 0 0}.bars i+i {background:var(--finance-expense-chart)}
-  .legend {font-size:.75rem}.legend span:first-child {color:var(--finance-income)}.legend span+span {color:var(--finance-expense)}
-  .split {margin-top:1.2rem}.track {height:8px;background:var(--line,#edf0f5);border-radius:8px;margin-top:.5rem;overflow:hidden}.track i {display:block;background:var(--finance-expense-chart);height:100%}.track .variable {background:var(--finance-expense-chart);opacity:.55}
-  .panel>small {margin-top:1rem}.filters {grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr));margin-bottom:1rem}.empty,.preview {background:var(--soft,#f5f6fa);padding:1rem;border-radius:10px;font-size:.88rem}.empty button {margin-left:.5rem}
-  .row {border-top:1px solid var(--line,#e3e6ee);padding:.85rem 0;overflow-wrap:anywhere}
-  dialog {width:min(94vw,440px);max-height:90vh;margin:auto;color:inherit} dialog::backdrop {background:#10163088}fieldset,label {display:grid;gap:.4rem}fieldset {gap:.85rem;margin-top:1rem}label {font-size:.85rem;font-weight:650}
-  :global(html.dark) {--card:#172032;--line:#354158;--soft:#202b40;--muted:#b6c3d9;--income:#91ddc6;--out:#ffb898}
-  :global(html.dark) .over {color:#b9b8ed}
-  @media(min-width:850px){.analysis-grid {grid-template-columns:1.65fr 1fr}}
+  .smart-bar { background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: .85rem 1rem; margin-bottom: 1.15rem; }
+  .smart-form { display: flex; gap: .6rem; flex-wrap: wrap; }
+  .smart-form input { flex: 1; min-width: min(100%, 260px); }
+  .smart-preview { margin-top: .85rem; padding-top: .85rem; border-top: 1px solid var(--line); display: flex; align-items: center; justify-content: space-between; gap: .8rem; flex-wrap: wrap; }
+  .smart-tags, .smart-actions { display: flex; align-items: center; gap: .45rem; flex-wrap: wrap; }
+
+  .bridge-banner { background: var(--soft); border: 1px solid var(--line); border-left: 4px solid #4940bb; border-radius: 14px; padding: 1rem 1.2rem; margin-bottom: 1rem; display: flex; align-items: center; justify-content: space-between; gap: 1rem; flex-wrap: wrap; }
+  .bridge-link { font-size: .85rem; font-weight: 700; color: #4940bb; text-decoration: none; }
+
+  .budget-alerts { display: flex; gap: .6rem; flex-wrap: wrap; margin-bottom: 1rem; }
+  .budget-pill { display: flex; align-items: center; gap: .75rem; background: #fef3c7; color: #92400e; border-color: #fcd34d; font-size: .8rem; }
+  .budget-pill.over { background: var(--finance-expense-soft); color: var(--finance-expense); border-color: var(--finance-expense); }
+
+  .basis-bar { display: flex; align-items: center; justify-content: flex-end; gap: .6rem; margin-bottom: .5rem; flex-wrap: wrap; }
+  .segmented { display: inline-flex; gap: .25rem; background: var(--soft); padding: .2rem; border-radius: 10px; border: 1px solid var(--line); }
+  .segmented button { border: 0; background: transparent; padding: .35rem .7rem; font-size: .78rem; }
+  .segmented button[aria-pressed=true] { background: var(--card); color: #4940bb; box-shadow: 0 1px 2px #0001; }
+
+  .welcome { display: flex; align-items: center; justify-content: space-between; gap: 1rem; flex-wrap: wrap; padding: 1.5rem; background: var(--soft); border-radius: 16px; margin-bottom: 1rem; }
+  .welcome p { max-width: 38rem; margin-top: .5rem; color: var(--muted); }
+  .networth-line { margin-top: .25rem; opacity: .95; }
+
+  .free-cash { margin-top: 1rem; }
+  .free-total { font-size: clamp(1.35rem, 2.2vw, 1.85rem); letter-spacing: -.04em; }
+  .formula-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 155px), 1fr)); gap: .75rem; margin-top: 1rem; padding-top: .9rem; border-top: 1px solid var(--line); }
+  .formula-grid b { font-size: .98rem; }
+
+  .quick-actions { display: grid; grid-template-columns: repeat(4, 1fr); gap: .75rem; margin: 1.25rem 0; }
+  .quick-actions button { display: flex; align-items: center; gap: .75rem; padding: .95rem; text-align: left; }
+  .quick-actions span { display: grid; place-items: center; border-radius: 10px; background: var(--soft); width: 2rem; height: 2rem; font-size: 1.15rem; }
+
+  .fixed-var-box { margin-top: 1.25rem; padding-top: 1rem; border-top: 1px solid var(--line); }
+  .donut-layout { display: grid; grid-template-columns: 145px 1fr; gap: 1rem; align-items: center; margin-top: .9rem; }
+  .donut { width: 140px; height: 140px; }
+  .donut-label { font-size: 10px; fill: var(--muted); }
+  .donut-val { font-size: 13px; font-weight: 800; fill: currentColor; }
+  .cat-list { display: grid; gap: .35rem; min-width: 0; }
+  .cat-row { display: flex; align-items: center; justify-content: space-between; gap: .5rem; border: 0; background: transparent; padding: .42rem .5rem; border-radius: 8px; text-align: left; width: 100%; }
+  .cat-row:hover { background: var(--soft); }
+  .cat-name { display: inline-flex; align-items: center; gap: .45rem; font-size: .83rem; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .cat-name small { display: inline; }
+  .dot { width: 9px; height: 9px; border-radius: 99px; flex-shrink: 0; }
+  .cat-right { display: flex; align-items: baseline; gap: .45rem; flex-shrink: 0; font-size: .82rem; }
+  .delta { display: inline; font-size: .72rem; font-weight: 700; }
+
+  .bottom-grid { display: grid; gap: 1rem; margin-top: 1rem; }
+  .due-row { display: flex; align-items: center; justify-content: space-between; gap: 1rem; width: 100%; text-align: left; border: 0; border-top: 1px solid var(--line); border-radius: 0; padding: .95rem 0; background: transparent; }
+  .upcoming .head { margin-bottom: .75rem; }
+  .goal-mini { margin-top: .85rem; }
+  .goal-bar { background: #4940bb !important; }
+
+  /* Statement styles */
+  .range-pills { display: flex; gap: .35rem; flex-wrap: wrap; margin-top: 1rem; }
+  .range-pills button { padding: .4rem .7rem; font-size: .78rem; }
+  .range-pills button[aria-pressed=true] { background: #4940bb; color: white; border-color: #4940bb; }
+  .custom-dates { display: flex; gap: .75rem; flex-wrap: wrap; margin-top: .75rem; }
+  .statement-summary { display: flex; align-items: center; justify-content: space-between; gap: 1rem; flex-wrap: wrap; background: var(--soft); border-radius: 12px; padding: .85rem 1rem; margin-bottom: 1rem; }
+  .bulk-bar { display: flex; align-items: center; gap: .5rem; flex-wrap: wrap; background: var(--soft); border: 1px solid #4940bb; border-radius: 12px; padding: .75rem 1rem; margin-bottom: 1rem; }
+  .bulk-bar input, .bulk-bar select { padding: .4rem .6rem; font-size: .8rem; }
+  .day-group { margin-top: .75rem; }
+  .day-header { display: flex; align-items: center; justify-content: space-between; padding: .45rem .65rem; background: var(--soft); border-radius: 8px; font-size: .8rem; }
+  .row-left, .row-right, .row-title { display: flex; align-items: center; gap: .6rem; flex-wrap: wrap; }
+  .row-left { flex: 1; min-width: min(100%, 260px); align-items: flex-start; }
+  .row-left input[type=checkbox] { margin-top: .3rem; width: 16px; height: 16px; accent-color: #4940bb; }
+  .link-btn { border: 0; background: transparent; text-align: left; padding: .1rem 0; font-size: .95rem; font-weight: 700; display: inline-flex; align-items: center; gap: .4rem; }
+  .pill { display: inline-block; font-size: .7rem; font-weight: 700; padding: .1rem .45rem; border-radius: 99px; background: var(--soft); color: var(--muted); }
+  .scope-pro { background: #ede9fe; color: #5b21b6; }
+  .mini { padding: .3rem .55rem; font-size: .76rem; }
+  .danger-ghost { color: var(--finance-expense); }
+
+  .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: .75rem; }
+  .actions-right { display: flex; gap: .6rem; margin-left: auto; }
+
+  :global(html.dark) .finance-app { --card: #172032; --line: #354158; --soft: #202b40; --muted: #b6c3d9; }
+  :global(html.dark) .bridge-link { color: #a5b4fc; }
+  :global(html.dark) .scope-pro { background: #312e81; color: #e0e7ff; }
+  :global(html.dark) .segmented button[aria-pressed=true] { color: #c7d2fe; }
+
+  button.danger { background: #a42137; color: white; border-color: #a42137; }
+  .head, .actions, .split, .row, .legend { display: flex; align-items: center; justify-content: space-between; gap: .75rem; flex-wrap: wrap; }
+  h1 { font-size: clamp(2rem, 4vw, 2.8rem); font-weight: 800; letter-spacing: -.055em; line-height: 1.15; }
+  h2 { font-weight: 750; font-size: 1.25rem; letter-spacing: -.035em; }
+  .over { color: #616697; font-size: .68rem; font-weight: 750; text-transform: uppercase; letter-spacing: .13em; margin-bottom: .35rem; }
+  .metrics, .analysis-grid, .filters { display: grid; gap: 1rem; margin-top: 1rem; }
+  .metrics { grid-template-columns: repeat(auto-fit, minmax(min(100%, 215px), 1fr)); }
+  .metrics article, .panel, dialog { background: var(--card, #fff); border: 1px solid var(--line, #dce1ec); border-radius: 18px; padding: clamp(1rem, 2vw, 1.5rem); }
+  .metrics article { display: grid; gap: .55rem; align-content: space-between; min-height: 145px; }
+  .metrics p { font-weight: 650; font-size: .9rem; }
+  .metrics strong { font-size: clamp(1.35rem, 2.2vw, 1.9rem); letter-spacing: -.05em; }
+  .metrics .balance { background: linear-gradient(120deg, #272557, #463da1); color: white; border: 0; }
+  .balance small { color: #dbdafa; }
+  small { display: block; color: var(--muted, #56647c); font-size: .78rem; }
+  .panel { margin-top: 1rem; min-width: 0; }
+  .analysis-grid .panel, .bottom-grid .panel { margin: 0; }
+  .income-icon, .expense-icon, .purple { display: inline-grid; place-items: center; width: 1.6rem; height: 1.6rem; border-radius: .6rem; font-style: normal; margin-right: .25rem; }
+  .income-icon { background: var(--finance-income-soft); color: var(--finance-income); }
+  .expense-icon { background: var(--finance-expense-soft); color: var(--finance-expense); }
+  .purple { background: #ece8ff; color: #523b91; }
+  button, input, select { background: var(--card, #fff); color: inherit; border: 1px solid var(--line, #cbd3df); border-radius: 9px; padding: .54rem .78rem; font-size: .84rem; }
+  button { font-weight: 650; cursor: pointer; }
+  button:hover:not(:disabled), button[aria-pressed=true] { border-color: #7771d9; }
+  button:disabled { opacity: .48; cursor: not-allowed; }
+  .primary { background: #4940bb; color: white; border-color: #4940bb; }
+  .chart { display: flex; height: 132px; gap: 6px; margin: 1rem 0 .5rem; background: repeating-linear-gradient(to top, transparent 0 31px, var(--line, #e5e8ef) 32px); }
+  .column { display: flex; flex: 1; min-width: 0; flex-direction: column; align-items: center; background: transparent; padding: 0; border: 1px solid transparent; }
+  .column b { font-size: .72rem; }
+  .bars { display: flex; align-items: flex-end; justify-content: center; flex: 1; width: 100%; gap: 3px; }
+  .bars i { width: 23%; max-width: 16px; background: var(--finance-income-chart); border-radius: 4px 4px 0 0; }
+  .bars i + i { background: var(--finance-expense-chart); }
+  .legend { font-size: .75rem; }
+  .legend span:first-child { color: var(--finance-income); }
+  .legend span + span { color: var(--finance-expense); }
+  .split { margin-top: .85rem; }
+  .track { height: 8px; background: var(--line, #edf0f5); border-radius: 8px; margin-top: .45rem; overflow: hidden; }
+  .track i { display: block; background: var(--finance-expense-chart); height: 100%; }
+  .track .variable { background: var(--finance-expense-chart); opacity: .55; }
+  .filters { grid-template-columns: repeat(auto-fit, minmax(min(100%, 165px), 1fr)); margin-bottom: 1rem; }
+  .empty, .preview { background: var(--soft, #f5f6fa); padding: 1rem; border-radius: 10px; font-size: .88rem; }
+  .empty button { margin-left: .5rem; }
+  .row { border-top: 1px solid var(--line, #e3e6ee); padding: .8rem .35rem; overflow-wrap: anywhere; }
+  dialog { width: min(94vw, 480px); max-height: 90vh; margin: auto; color: inherit; }
+  dialog:modal { overscroll-behavior: contain; }
+  dialog::backdrop { background: #10163088; overflow: hidden; overscroll-behavior: contain; }
+  fieldset, label { display: grid; gap: .4rem; }
+  fieldset { gap: .85rem; margin-top: 1rem; border: 0; padding: 0; }
+  label { font-size: .84rem; font-weight: 650; }
+  :global(html.dark) .over { color: #b9b8ed; }
+  @media (min-width: 900px) {
+    .analysis-grid { grid-template-columns: 1.25fr 1fr; }
+    .bottom-grid { grid-template-columns: 1.2fr 1fr; }
+  }
+  @media (max-width: 640px) {
+    .quick-actions { grid-template-columns: 1fr 1fr; }
+    .donut-layout { grid-template-columns: 1fr; justify-items: center; }
+    .cat-list { width: 100%; }
+    .two-col { grid-template-columns: 1fr; }
+    .page-heading .actions { width: 100%; }
+    .section-nav { margin-inline: -1rem; padding-inline: .5rem; }
+    .section-nav button { padding: .85rem .65rem; }
+    .metrics { gap: .6rem; }
+  }
 </style>

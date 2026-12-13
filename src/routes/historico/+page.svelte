@@ -1,6 +1,20 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
-  import { deleteQuote, getQuoteHistory, getQuotes, restoreQuote, updateQuoteStatus, type QuoteResponse, type QuoteRevision, type QuoteStatus } from '$lib/api';
+  import { onMount, tick } from 'svelte';
+  import {
+    addEntry,
+    deleteQuote,
+    financeAction,
+    getLedger,
+    getQuoteHistory,
+    getQuotes,
+    restoreQuote,
+    updateQuoteStatus,
+    type BankAccount,
+    type QuoteResponse,
+    type QuoteRevision,
+    type QuoteStatus,
+  } from '$lib/api';
+  import { financeToday } from '$lib/invoiceAlerts';
   import { gerarOrcamentoPDF } from '$lib/pdfGenerator';
   import Seo from '$lib/Seo.svelte';
 
@@ -32,6 +46,18 @@
   let expandedHistoryId = '';
   let restoringRevisionId = '';
   let quotePendingDeletion: QuoteResponse | null = null;
+
+  // Financeiro integration state
+  let financeAccounts: BankAccount[] = [];
+  let linkedQuoteIds = new Set<string>();
+  let financeDialog: HTMLDialogElement;
+  let quoteForFinance: QuoteResponse | null = null;
+  let financeMode: 'entry' | 'plan' = 'entry';
+  let financeAccountId = '';
+  let financeDay = financeToday();
+  let includePartsExpense = false;
+  let financeBusy = false;
+  let financeError = '';
 
   $: normalizedQuery = query.trim().toLocaleLowerCase('pt-BR');
   $: filteredQuotes = quotes.filter((quote) => {
@@ -66,7 +92,112 @@
       filterStatus = requestedStatus;
     }
     loadQuotes();
+    void loadFinanceState();
   });
+
+  async function loadFinanceState() {
+    try {
+      const ledger = await getLedger();
+      financeAccounts = (ledger.accounts || []).filter((a) => !a.archived);
+      linkedQuoteIds = new Set([
+        ...(ledger.entries || []).map((e) => e.quote_id).filter(Boolean) as string[],
+        ...(ledger.plans || []).flatMap((p) => p.rows.map((r) => r.quote_id).filter(Boolean) as string[]),
+      ]);
+    } catch {
+      financeAccounts = [];
+    }
+  }
+
+  async function openFinanceBridge(quote: QuoteResponse) {
+    quoteForFinance = quote;
+    financeMode = quote.status === 'concluido' ? 'entry' : 'plan';
+    financeAccountId = financeAccounts[0]?.id || '';
+    financeDay = financeToday();
+    includePartsExpense = (quote.total_pecas || 0) > 0;
+    financeError = '';
+    await tick();
+    financeDialog.showModal();
+  }
+
+  async function submitFinanceBridge() {
+    if (!quoteForFinance || financeBusy) return;
+    if (!financeAccountId && financeMode === 'entry') {
+      financeError = 'Cadastre uma conta ativa na aba Financeiro antes de lançar.';
+      return;
+    }
+    financeBusy = true;
+    financeError = '';
+    try {
+      const q = quoteForFinance;
+      const revenueCents = Math.round(q.valor_total * 100);
+      const partsCents = Math.round((q.total_pecas || 0) * 100);
+      const desc = `Orçamento ${shortId(q.id)} · ${q.cliente.nome}`;
+      if (financeMode === 'entry') {
+        await addEntry({
+          account: financeAccountId,
+          description: desc,
+          category: 'Serviços',
+          kind: 'entrada',
+          day: financeDay,
+          amount: revenueCents,
+          scope: 'profissional',
+          tags: ['orcamento'],
+          quote_id: q.id,
+        });
+        if (includePartsExpense && partsCents > 0) {
+          await addEntry({
+            account: financeAccountId,
+            description: `Peças · ${desc}`,
+            category: 'Peças e insumos',
+            kind: 'variável',
+            day: financeDay,
+            amount: partsCents,
+            scope: 'profissional',
+            tags: ['orcamento', 'pecas'],
+            quote_id: q.id,
+          });
+        }
+        toast = 'Orçamento lançado no Financeiro!';
+      } else {
+        await financeAction('plans', {
+          description: desc,
+          category: 'Serviços',
+          kind: 'entrada',
+          day: financeDay,
+          amount: revenueCents,
+          months: 1,
+          method: 'debit',
+          account: financeAccountId || null,
+          scope: 'profissional',
+          tags: ['orcamento'],
+          quote_id: q.id,
+        });
+        if (includePartsExpense && partsCents > 0) {
+          await financeAction('plans', {
+            description: `Peças · ${desc}`,
+            category: 'Peças e insumos',
+            kind: 'variável',
+            day: financeDay,
+            amount: partsCents,
+            months: 1,
+            method: 'debit',
+            account: financeAccountId || null,
+            scope: 'profissional',
+            tags: ['orcamento', 'pecas'],
+            quote_id: q.id,
+          });
+        }
+        toast = 'Recebimento agendado no Financeiro!';
+      }
+      financeDialog.close();
+      await loadFinanceState();
+      window.setTimeout(() => (toast = ''), 3500);
+    } catch (reason) {
+      financeError = reason instanceof Error ? reason.message : 'Não foi possível enviar para o Financeiro.';
+    } finally {
+      financeBusy = false;
+    }
+  }
 
   async function loadQuotes() {
     loading = true;
@@ -414,6 +545,7 @@
                     {#if quote.cliente.telefone}<span>{quote.cliente.telefone}</span>{:else}<span>Sem telefone</span>{/if}
                     {#if quote.observacoes}<span class="max-w-xs truncate text-indigo-500" title={quote.observacoes}>Com observações</span>{/if}
                     {#if quote.margem_percentual != null}<span class="text-emerald-600">Margem {quote.margem_percentual.toFixed(0)}%</span>{/if}
+                    {#if linkedQuoteIds.has(quote.id)}<span class="rounded-md bg-emerald-50 px-2 py-0.5 font-bold text-emerald-700">No financeiro ✓</span>{/if}
                   </div>
                 </div>
               </div>
@@ -428,6 +560,11 @@
               <p class="hidden text-xs text-slate-400 sm:block">Última referência: {quote.observacoes ? 'há observações salvas' : 'sem observações adicionais'}</p>
               <div class="flex flex-wrap gap-2 sm:justify-end">
                 <a href={`/?edit=${encodeURIComponent(quote.id)}`} class="action-button action-primary" title="Editar orçamento">✎ <span>Editar</span></a>
+                {#if (quote.status === 'aprovado' || quote.status === 'concluido') && !linkedQuoteIds.has(quote.id)}
+                  <button type="button" class="action-button action-whatsapp" on:click={() => openFinanceBridge(quote)} title="Enviar valor deste orçamento para o Financeiro">
+                    $ <span>{quote.status === 'concluido' ? 'Lançar no financeiro' : 'Agendar no financeiro'}</span>
+                  </button>
+                {/if}
                 <a href={`/?clone=${encodeURIComponent(quote.id)}`} class="action-button" title="Duplicar orçamento">⧉ <span>Duplicar</span></a>
                 <button type="button" class="action-button action-pdf" on:click={() => gerarOrcamentoPDF(quote)} title="Baixar PDF">↓ <span>PDF</span></button>
                 <button type="button" class="action-button" on:click={() => copyShareLink(quote)} title="Copiar link público">⌁ <span>Link</span></button>
@@ -462,6 +599,54 @@
     {/if}
   </section>
 </div>
+
+<dialog bind:this={financeDialog} class="finance-bridge-dialog" aria-labelledby="bridge-dialog-title" on:cancel={(e) => { if (financeBusy) e.preventDefault(); }}>
+  <form on:submit|preventDefault={submitFinanceBridge} class="space-y-4">
+    <h2 id="bridge-dialog-title" class="text-lg font-extrabold text-slate-950">Enviar orçamento ao Financeiro</h2>
+    {#if quoteForFinance}
+      <div class="rounded-xl border border-slate-200 bg-slate-50 p-3 text-sm">
+        <p class="font-bold text-slate-800">{quoteForFinance.cliente.nome} · {shortId(quoteForFinance.id)}</p>
+        <p class="mt-1 text-xs text-slate-500">Valor total: <b>{money(quoteForFinance.valor_total)}</b>{#if quoteForFinance.total_pecas > 0} · Peças: {money(quoteForFinance.total_pecas)}{/if}</p>
+      </div>
+      <fieldset disabled={financeBusy} class="space-y-3">
+        <label class="block text-xs font-bold text-slate-600">
+          Como registrar
+          <select class="field mt-1" bind:value={financeMode}>
+            <option value="entry">Lançar entrada imediatamente no extrato</option>
+            <option value="plan">Agendar recebimento futuro na agenda</option>
+          </select>
+        </label>
+        <label class="block text-xs font-bold text-slate-600">
+          Conta bancária
+          <select class="field mt-1" required={financeMode === 'entry'} bind:value={financeAccountId}>
+            {#if financeMode === 'plan'}<option value="">Definir conta na baixa</option>{/if}
+            {#each financeAccounts as acc}<option value={acc.id}>{acc.name}</option>{/each}
+          </select>
+        </label>
+        {#if !financeAccounts.length}
+          <p class="text-xs text-amber-700">Você ainda não possui contas ativas no <a href="/financeiro" class="underline font-bold">Financeiro</a>.</p>
+        {/if}
+        <label class="block text-xs font-bold text-slate-600">
+          {financeMode === 'entry' ? 'Data do recebimento' : 'Data prevista'}
+          <input type="date" class="field mt-1" required bind:value={financeDay} />
+        </label>
+        {#if quoteForFinance.total_pecas > 0}
+          <label class="flex items-center gap-2 text-xs font-semibold text-slate-700">
+            <input type="checkbox" bind:checked={includePartsExpense} />
+            Também registrar custo de peças ({money(quoteForFinance.total_pecas)}) como despesa profissional
+          </label>
+        {/if}
+        {#if financeError}<p role="alert" class="text-xs font-semibold text-rose-600">{financeError}</p>{/if}
+        <div class="flex justify-end gap-2 pt-2">
+          <button type="button" class="action-button" on:click={() => financeDialog.close()}>Cancelar</button>
+          <button type="submit" class="action-button action-primary" disabled={financeBusy || (financeMode === 'entry' && !financeAccounts.length)}>
+            {financeBusy ? 'Enviando…' : financeMode === 'entry' ? 'Lançar no financeiro' : 'Agendar recebimento'}
+          </button>
+        </div>
+      </fieldset>
+    {/if}
+  </form>
+</dialog>
 
 <style>
   .filter-pill {
@@ -522,5 +707,19 @@
 
   .pipeline-stage.filter-active strong {
     @apply bg-white/15 text-white;
+  }
+
+  .finance-bridge-dialog {
+    @apply m-auto w-[min(94vw,460px)] rounded-2xl border border-slate-200 bg-white p-5 shadow-2xl;
+  }
+
+  .finance-bridge-dialog:modal {
+    overscroll-behavior: contain;
+  }
+
+  .finance-bridge-dialog::backdrop {
+    background: rgba(15, 23, 42, 0.55);
+    overflow: hidden;
+    overscroll-behavior: contain;
   }
 </style>

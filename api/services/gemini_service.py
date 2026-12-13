@@ -5,7 +5,12 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import unicodedata
+from datetime import date, timedelta
+from typing import Literal
+
+from pydantic import BaseModel, Field
 
 try:
     from google import genai
@@ -239,3 +244,270 @@ def interpretar_pedido_cliente(
             "Falha ao interpretar pedido com Gemini; usando fallback local.",
         )
         return _fallback_interpretation(mensagem_cliente, catalogo)
+
+
+class SmartFinanceEntry(BaseModel):
+    description: str = Field(min_length=1, max_length=160)
+    amount: int | None = Field(default=None, ge=1)
+    kind: Literal["entrada", "fixo", "variável"] = "variável"
+    method: Literal["debit", "credit"] = "debit"
+    category: str = Field(default="Sem categoria", min_length=1, max_length=60)
+    day: str
+    installments: int = Field(default=1, ge=1, le=48)
+    account: str | None = None
+    card: str | None = None
+    scope: Literal["pessoal", "profissional"] = "pessoal"
+    tags: list[str] = Field(default_factory=list)
+    confidence: Literal["high", "medium", "low"] = "medium"
+    source: Literal["gemini", "local"] = "local"
+
+
+_KEYWORD_CATEGORIES: tuple[tuple[tuple[str, ...], str, Literal["entrada", "fixo", "variável"]], ...] = (
+    (("ifood", "rappi", "mercado", "supermercado", "padaria", "restaurante", "almoco", "jantar", "lanche", "cafe", "acai", "pizza", "hamburguer", "hortifruti", "acougue"), "Alimentação", "variável"),
+    (("uber", "99", "gasolina", "etanol", "combustivel", "posto", "estacionamento", "pedagio", "onibus", "metro", "passagem", "oficina", "ipva"), "Transporte", "variável"),
+    (("aluguel", "condominio", "iptu", "luz", "energia", "agua", "gas", "internet", "fibra", "energia eletrica"), "Moradia", "fixo"),
+    (("netflix", "spotify", "youtube", "icloud", "chatgpt", "claude", "gemini", "prime", "disney", "hbo", "max", "assinatura", "plano celular", "vivo", "claro", "tim"), "Assinaturas", "fixo"),
+    (("farmacia", "remedio", "consulta", "medico", "dentista", "exame", "academia", "plano de saude", "unimed", "psicologo", "terapia"), "Saúde", "variável"),
+    (("cinema", "show", "viagem", "hotel", "bar", "jogo", "steam", "ingresso", "lazer", "passeio"), "Lazer", "variável"),
+    (("curso", "faculdade", "livro", "escola", "mensalidade", "udemy", "alura"), "Educação", "fixo"),
+    (("salario", "pagamento salario", "adiantamento", "13o", "decimo", "ferias", "bonus"), "Salário", "entrada"),
+    (("freela", "freelance", "cliente", "orcamento", "servico", "venda", "comissao", "pix recebido", "recebi", "recebimento", "rendimento", "dividendo"), "Serviços", "entrada"),
+)
+
+
+def _fallback_parse_finance_entry(
+    text: str,
+    accounts: list[dict],
+    cards: list[dict],
+    rules: list[dict],
+    today: str,
+) -> dict:
+    raw = text.strip()
+    norm = _normalizar(raw)
+    today_date = date.fromisoformat(today)
+
+    # 1. Extract hashtags
+    tags = [m.group(1)[:30] for m in re.finditer(r"#([A-Za-z0-9_\-À-ÿ]+)", raw)]
+    working = re.sub(r"#[A-Za-z0-9_\-À-ÿ]+", " ", raw)
+
+    # 2. Extract installments (e.g. "em 3x", "3x", "10 parcelas")
+    installments = 1
+    inst_match = re.search(r"\b(?:em\s+)?(\d{1,2})\s*(?:x|vezes|parcelas?)\b", working, flags=re.I)
+    if inst_match:
+        val = int(inst_match.group(1))
+        if 1 <= val <= 48:
+            installments = val
+            working = working[:inst_match.start()] + " " + working[inst_match.end():]
+
+    # 3. Extract date ("ontem", "anteontem", "hoje", "dd/mm", "dd/mm/yyyy")
+    entry_day = today
+    if re.search(r"\banteontem\b", norm):
+        entry_day = (today_date - timedelta(days=2)).isoformat()
+        working = re.sub(r"\banteontem\b", " ", working, flags=re.I)
+    elif re.search(r"\bontem\b", norm):
+        entry_day = (today_date - timedelta(days=1)).isoformat()
+        working = re.sub(r"\bontem\b", " ", working, flags=re.I)
+    elif re.search(r"\bhoje\b", norm):
+        working = re.sub(r"\bhoje\b", " ", working, flags=re.I)
+    else:
+        date_match = re.search(r"\b(\d{1,2})/(\d{1,2})(?:/(\d{2,4}))?\b", working)
+        if date_match:
+            d, m = int(date_match.group(1)), int(date_match.group(2))
+            y_raw = date_match.group(3)
+            y = int(y_raw) + (2000 if y_raw and len(y_raw) == 2 else 0) if y_raw else today_date.year
+            try:
+                entry_day = date(y, m, d).isoformat()
+                working = working[:date_match.start()] + " " + working[date_match.end():]
+            except ValueError:
+                pass
+
+    # 4. Extract amount (supports "R$ 1.250,50", "68,50", "68.50", "320")
+    amount: int | None = None
+    amount_match = re.search(
+        r"(?:r\$\s*)?(\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?|\d+(?:[.,]\d{1,2})?)\b",
+        working,
+        flags=re.I,
+    )
+    if amount_match:
+        num = amount_match.group(1)
+        if "," in num:
+            num = num.replace(".", "").replace(",", ".")
+        try:
+            cents = round(float(num) * 100)
+            if cents > 0:
+                amount = cents
+                working = working[:amount_match.start()] + " " + working[amount_match.end():]
+        except ValueError:
+            pass
+
+    # 5. Match card / account names and payment method
+    matched_card = None
+    matched_account = None
+    wants_credit = installments > 1 or bool(re.search(r"\b(credito|cartao|fatura|parcelado)\b", norm))
+    wants_debit = bool(re.search(r"\b(debito|pix|dinheiro|conta|transferencia|ted|boleto)\b", norm))
+
+    for c in sorted(cards, key=lambda x: len(x.get("name", "")), reverse=True):
+        cname = _normalizar(c.get("name", ""))
+        if cname and cname in norm:
+            matched_card = c["id"]
+            working = re.sub(re.escape(c["name"]), " ", working, flags=re.I)
+            break
+
+    for a in sorted(accounts, key=lambda x: len(x.get("name", "")), reverse=True):
+        aname = _normalizar(a.get("name", ""))
+        if aname and aname in norm:
+            matched_account = a["id"]
+            working = re.sub(re.escape(a["name"]), " ", working, flags=re.I)
+            break
+
+    # 6. Determine kind, category, scope
+    kind: Literal["entrada", "fixo", "variável"] = "variável"
+    category = "Sem categoria"
+    scope: Literal["pessoal", "profissional"] = "pessoal"
+
+    if re.search(r"\b(profissional|trabalho|empresa|pj|freela|cliente|orcamento|servico)\b", norm):
+        scope = "profissional"
+
+    if re.search(r"\b(recebi|recebimento|entrada|salario|freela|venda|reembolso|dividendo|rendimento)\b", norm):
+        kind = "entrada"
+    elif re.search(r"\b(fixo|mensal|assinatura|aluguel|condominio|internet|plano)\b", norm):
+        kind = "fixo"
+
+    # First check user custom rules
+    rule_hit = False
+    for rule in rules:
+        pat = _normalizar(rule.get("pattern", ""))
+        if pat and pat in norm:
+            category = rule.get("category") or category
+            if rule.get("kind"):
+                kind = rule["kind"]
+            if rule.get("scope"):
+                scope = rule["scope"]
+            if rule.get("tags"):
+                tags = list(dict.fromkeys([*tags, *rule["tags"]]))
+            rule_hit = True
+            break
+
+    if not rule_hit:
+        for keywords, cat, default_kind in _KEYWORD_CATEGORIES:
+            if any(kw in norm for kw in keywords):
+                category = cat
+                if kind == "variável":
+                    kind = default_kind
+                break
+
+    if kind == "entrada":
+        method: Literal["debit", "credit"] = "debit"
+        installments = 1
+        matched_card = None
+    elif wants_credit or (matched_card and not wants_debit and not matched_account):
+        method = "credit"
+        if not matched_card and cards:
+            matched_card = cards[0]["id"]
+    else:
+        method = "debit"
+        matched_card = None
+        if not matched_account and accounts:
+            matched_account = accounts[0]["id"]
+
+    # Clean noise tokens from description
+    working = re.sub(r"\b(?:no|na|do|da|de|em|com|por|para|via|r\$|crédito|credito|débito|debito|cartão|cartao|pix|entrada|gasto|fixo|variável|variavel)\b", " ", working, flags=re.I)
+    description = re.sub(r"\s+", " ", working).strip(" -–·,.")
+    if not description:
+        description = category if category != "Sem categoria" else raw[:160]
+    else:
+        description = description[0].upper() + description[1:]
+
+    confidence: Literal["high", "medium", "low"] = "high" if (amount and description) else "low"
+    return SmartFinanceEntry(
+        description=description[:160],
+        amount=amount,
+        kind=kind,
+        method=method,
+        category=category,
+        day=entry_day,
+        installments=installments,
+        account=matched_account if method == "debit" else None,
+        card=matched_card if method == "credit" else None,
+        scope=scope,
+        tags=tags[:10],
+        confidence=confidence,
+        source="local",
+    ).model_dump(mode="json")
+
+
+def interpretar_lancamento_financeiro(
+    texto: str,
+    accounts: list[dict],
+    cards: list[dict],
+    categories: list[str],
+    rules: list[dict],
+    today: str,
+) -> dict:
+    """Parse a natural-language financial entry using Gemini with deterministic fallback."""
+    if not texto or not texto.strip():
+        raise ValueError("Informe uma descrição do lançamento.")
+
+    fallback = _fallback_parse_finance_entry(texto, accounts, cards, rules, today)
+    if client is None or types is None:
+        return fallback
+
+    try:
+        acc_list = [{"id": a["id"], "name": a["name"], "type": a.get("type", "checking")} for a in accounts]
+        card_list = [{"id": c["id"], "name": c["name"]} for c in cards]
+        prompt = f"""Você é um assistente financeiro pessoal brasileiro.
+Extraia um único lançamento financeiro a partir do texto livre abaixo.
+Data de hoje: {today}.
+Contas disponíveis: {json.dumps(acc_list, ensure_ascii=False)}
+Cartões disponíveis: {json.dumps(card_list, ensure_ascii=False)}
+Categorias existentes: {json.dumps(categories, ensure_ascii=False)}
+
+Regras:
+- amount deve estar em CENTAVOS (ex.: R$ 68,50 -> 6850). Se não houver valor, use null.
+- kind: "entrada" para recebimentos/salário/freela, "fixo" para contas recorrentes/assinaturas/aluguel, "variável" para gastos pontuais.
+- method: "credit" se mencionar cartão, crédito ou parcelas (>1), caso contrário "debit".
+- Se method="credit", escolha o id do cartão correspondente em card (ou o primeiro disponível) e account=null.
+- Se method="debit", escolha o id da conta correspondente em account (ou a primeira disponível) e card=null e installments=1.
+- description: título limpo e conciso em português.
+- day: formato YYYY-MM-DD (interprete "ontem", "hoje", "dd/mm" com base em {today}).
+- scope: "profissional" se relacionado a trabalho/freela/cliente/PJ, senão "pessoal".
+- Retorne apenas ids válidos presentes nas listas acima.
+
+Texto do usuário:
+<texto>
+{texto.strip()}
+</texto>"""
+        response = client.models.generate_content(
+            model=GEMINI_MODEL,
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_schema=SmartFinanceEntry,
+                temperature=0.1,
+            ),
+        )
+        parsed = getattr(response, "parsed", None)
+        if parsed is None:
+            response_text = getattr(response, "text", None)
+            if not response_text:
+                return fallback
+            parsed = SmartFinanceEntry.model_validate_json(response_text)
+        elif not isinstance(parsed, SmartFinanceEntry):
+            parsed = SmartFinanceEntry.model_validate(parsed)
+
+        result = parsed.model_dump(mode="json")
+        valid_acc_ids = {a["id"] for a in accounts}
+        valid_card_ids = {c["id"] for c in cards}
+        if result["account"] not in valid_acc_ids:
+            result["account"] = fallback["account"]
+        if result["card"] not in valid_card_ids:
+            result["card"] = fallback["card"]
+        if result["kind"] == "entrada":
+            result["method"] = "debit"
+            result["card"] = None
+            result["installments"] = 1
+        result["source"] = "gemini"
+        return result
+    except Exception:
+        logger.exception("Falha ao interpretar lançamento com Gemini; usando fallback local.")
+        return fallback

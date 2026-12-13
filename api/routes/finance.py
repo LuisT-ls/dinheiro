@@ -3,20 +3,48 @@ import calendar
 import hashlib
 from secrets import token_hex
 from uuid import UUID
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from zoneinfo import ZoneInfo
 from typing import Literal
 
 from google.cloud import firestore
-from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from .finance_store import atomic
 from . import local_finance
 from ..config import db
+from ..rate_limit import enforce_rate_limit
 from ..security import require_authenticated_user
 
 router = APIRouter(prefix="/finance", dependencies=[Depends(require_authenticated_user)])
+
+COLLECTIONS = ("accounts", "entries", "plans", "budgets", "cards", "purchases", "invoices", "goals", "rules")
+AccountType = Literal["checking", "wallet", "savings", "investment", "benefits"]
+EntryScope = Literal["pessoal", "profissional"]
+
+
+def _clean_tags(value: list[str] | None) -> list[str]:
+    if not value:
+        return []
+    seen = set()
+    cleaned = []
+    for item in value:
+        tag = str(item).strip().lstrip("#")[:30]
+        key = tag.casefold()
+        if tag and key not in seen:
+            seen.add(key)
+            cleaned.append(tag)
+    return cleaned[:10]
+
+
+def _dump_entry_fields(model: BaseModel) -> dict:
+    data = model.model_dump(mode="json", exclude_none=True)
+    if not data.get("tags"):
+        data.pop("tags", None)
+    if data.get("scope") == "pessoal":
+        data.pop("scope", None)
+    return data
 
 
 class Account(BaseModel):
@@ -24,6 +52,7 @@ class Account(BaseModel):
     name: str = Field(min_length=1, max_length=80)
     archived: bool = False
     opening: int = Field(strict=True, ge=-99999999999, le=99999999999)
+    type: AccountType = "checking"
 
 
 class Entry(BaseModel):
@@ -34,6 +63,15 @@ class Entry(BaseModel):
     description: str = Field(min_length=1, max_length=160)
     kind: Literal["entrada", "fixo", "variável"]
     amount: int = Field(strict=True, gt=0, le=99999999999)
+    notes: str | None = Field(default=None, max_length=500)
+    tags: list[str] = Field(default_factory=list)
+    scope: EntryScope = "pessoal"
+    quote_id: str | None = Field(default=None, max_length=80)
+
+    @field_validator("tags", mode="before")
+    @classmethod
+    def normalize_tags(cls, value):
+        return _clean_tags(value)
 
 
 class Transfer(Entry):
@@ -66,7 +104,17 @@ def ledger():
         return {**local_finance.read(), "storage": "local"}
     return {
         name: [{**doc.to_dict(), "id": doc.id} for doc in collection(name).stream()]
-        for name in ("accounts", "entries", "plans", "budgets", "cards", "purchases", "invoices")
+        for name in COLLECTIONS
+    }
+
+
+@router.get("/export")
+def export_backup():
+    data = ledger()
+    return {
+        "version": 1,
+        "exported_at": datetime.now(timezone.utc).isoformat(),
+        **{name: data.get(name, []) for name in COLLECTIONS},
     }
 
 
@@ -101,7 +149,7 @@ def require_account(read, key, allowed=()):
 
 def persist_entry(entry, identifier=None):
     key = identifier or token_hex(10)
-    payload = entry.model_dump(mode="json")
+    payload = _dump_entry_fields(entry)
 
     def change(read, write):
         previous = read("entries", key) if identifier else {}
@@ -117,14 +165,177 @@ def persist_entry(entry, identifier=None):
             if entry.destination == entry.account:
                 raise HTTPException(422, "Escolha contas diferentes.")
             require_account(read, entry.destination, allowed)
-        write("entries", key, {**previous, **payload})
-        return {**payload, "id": key}
+        merged = {k: v for k, v in previous.items() if k in ("reference", "quote_id")}
+        merged.update(payload)
+        write("entries", key, merged)
+        return {**merged, "id": key}
+
     return atomic(local_enabled(), change)
 
 
 @router.put("/entries/{identifier}")
 def update_entry(identifier: str, entry: Transfer | Entry):
     return persist_entry(entry, identifier)
+
+
+@router.delete("/entries/{identifier}")
+def delete_entry(identifier: str):
+    def remove(read, write):
+        previous = read("entries", identifier)
+        if previous is None:
+            raise HTTPException(404, "Lançamento não encontrado.")
+        if previous.get("invoice"):
+            raise HTTPException(409, "Estorne o pagamento diretamente na fatura do cartão.")
+        plans = read("plans", None)
+        write("entries", identifier, None)
+        for plan_id, plan in plans.items():
+            changed = False
+            for row in plan["rows"]:
+                if row.get("settled") == identifier:
+                    row.pop("settled", None)
+                    row.pop("settled_day", None)
+                    row.pop("settled_amount", None)
+                    changed = True
+            if changed:
+                write("plans", plan_id, plan)
+
+    atomic(local_enabled(), remove)
+    return {"id": identifier}
+
+
+class BulkEntryAction(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    ids: list[str] = Field(min_length=1, max_length=200)
+    sources: dict[str, Literal["entries", "purchases"]] = Field(default_factory=dict)
+    action: Literal["update", "delete"]
+    category: str | None = Field(default=None, min_length=1, max_length=60)
+    kind: Literal["entrada", "fixo", "variável"] | None = None
+    scope: EntryScope | None = None
+    add_tags: list[str] = Field(default_factory=list)
+
+    @field_validator("add_tags", mode="before")
+    @classmethod
+    def normalize_tags(cls, value):
+        return _clean_tags(value)
+
+
+@router.post("/entries/bulk")
+def bulk_entries(payload: BulkEntryAction):
+    def apply(read, write):
+        from .cards import remove_purchase_staged, revert_settled_plans_staged
+
+        pending = {}
+
+        def staged_read(kind, key):
+            if (kind, key) in pending:
+                return pending[kind, key]
+            return read(kind, key)
+
+        def staged_write(kind, key, value):
+            pending[kind, key] = value
+
+        # Pre-read plans once if deleting so Firestore transactions read before writing.
+        plans_snapshot = read("plans", None) if payload.action == "delete" else {}
+
+        processed = 0
+        skipped = 0
+        for item_id in dict.fromkeys(payload.ids):
+            source = payload.sources.get(item_id, "entries")
+            record = staged_read(source, item_id)
+            if record is None:
+                other = "purchases" if source == "entries" else "entries"
+                record = staged_read(other, item_id)
+                if record is None:
+                    skipped += 1
+                    continue
+                source = other
+
+            if source == "entries" and record.get("invoice"):
+                skipped += 1
+                continue
+
+            if payload.action == "delete":
+                if source == "purchases":
+                    try:
+                        remove_purchase_staged(read, staged_read, staged_write, item_id, record)
+                    except HTTPException:
+                        skipped += 1
+                        continue
+                else:
+                    staged_write("entries", item_id, None)
+                for plan_id, plan in plans_snapshot.items():
+                    changed = False
+                    for row in plan["rows"]:
+                        if row.get("settled") == item_id:
+                            row.pop("settled", None)
+                            row.pop("settled_day", None)
+                            row.pop("settled_amount", None)
+                            changed = True
+                    if changed:
+                        staged_write("plans", plan_id, plan)
+                processed += 1
+            else:
+                updated = {**record}
+                if payload.category and updated.get("kind") != "transferência":
+                    updated["category"] = payload.category
+                if payload.kind and updated.get("kind") != "transferência":
+                    if source == "purchases" and payload.kind == "entrada":
+                        pass
+                    else:
+                        updated["kind"] = payload.kind
+                if payload.scope:
+                    if payload.scope == "pessoal":
+                        updated.pop("scope", None)
+                    else:
+                        updated["scope"] = payload.scope
+                if payload.add_tags:
+                    updated["tags"] = _clean_tags([*(updated.get("tags") or []), *payload.add_tags])
+                staged_write(source, item_id, updated)
+                processed += 1
+
+        for (kind, key), value in pending.items():
+            write(kind, key, value)
+        return {"count": processed, "skipped": skipped}
+
+    return atomic(local_enabled(), apply)
+
+
+class ReconcileAccount(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    target_balance: int = Field(strict=True, ge=-99999999999, le=99999999999)
+    day: date
+    description: str = Field(default="Ajuste de conciliação", min_length=1, max_length=160)
+
+
+@router.post("/accounts/{identifier}/reconcile")
+def reconcile_account(identifier: str, payload: ReconcileAccount):
+    def apply(read, write):
+        account = read("accounts", identifier)
+        if account is None or account.get("archived"):
+            raise HTTPException(409, "Selecione uma conta ativa.")
+        entries = read("entries", None)
+        current = account.get("opening", 0)
+        for entry in entries.values():
+            if entry.get("account") == identifier:
+                current += entry["amount"] if entry["kind"] == "entrada" else -entry["amount"]
+            if entry.get("kind") == "transferência" and entry.get("destination") == identifier:
+                current += entry["amount"]
+        diff = payload.target_balance - current
+        if diff == 0:
+            return {"adjusted": False, "diff": 0, "balance": current}
+        key = token_hex(10)
+        entry_data = {
+            "account": identifier,
+            "category": "Ajuste",
+            "day": payload.day.isoformat(),
+            "description": payload.description,
+            "kind": "entrada" if diff > 0 else "variável",
+            "amount": abs(diff),
+        }
+        write("entries", key, entry_data)
+        return {"adjusted": True, "diff": diff, "balance": payload.target_balance, "entry": {**entry_data, "id": key}}
+
+    return atomic(local_enabled(), apply)
 
 
 def manage_account(identifier, action, account=None):
@@ -188,6 +399,15 @@ class Plan(BaseModel):
     method: Literal["debit", "credit"] = "debit"
     account: str | None = Field(default=None, pattern=r"^[A-Za-z0-9]{20}$")
     card: str | None = Field(default=None, pattern=r"^[A-Za-z0-9]{20}$")
+    notes: str | None = Field(default=None, max_length=500)
+    tags: list[str] = Field(default_factory=list)
+    scope: EntryScope = "pessoal"
+    quote_id: str | None = Field(default=None, max_length=80)
+
+    @field_validator("tags", mode="before")
+    @classmethod
+    def normalize_tags(cls, value):
+        return _clean_tags(value)
 
     @model_validator(mode="after")
     def validate_method(self):
@@ -200,13 +420,21 @@ class Plan(BaseModel):
         return self
 
 
-
 def installments(plan, count):
     rows = []
+    base = plan.model_dump(exclude={"months", "day"}, exclude_none=True)
+    if not base.get("tags"):
+        base.pop("tags", None)
+    if base.get("scope") == "pessoal":
+        base.pop("scope", None)
+    if "account" not in base:
+        base["account"] = plan.account
+    if "card" not in base:
+        base["card"] = plan.card
     for offset in range(count):
         year, month = divmod(plan.day.year * 12 + plan.day.month - 1 + offset, 12)
         day = min(plan.day.day, calendar.monthrange(year, month + 1)[1])
-        rows.append({**plan.model_dump(exclude={"months", "day"}), "day": date(year, month + 1, day).isoformat()})
+        rows.append({**base, "day": date(year, month + 1, day).isoformat()})
     return rows
 
 
@@ -222,9 +450,11 @@ def validate_plan_destination(read, plan):
 def create_plan(plan: Plan):
     key = token_hex(10)
     rows = installments(plan, plan.months)
+
     def create(read, write):
         validate_plan_destination(read, plan)
         write("plans", key, {"rows": rows})
+
     atomic(local_enabled(), create)
     return {"id": key}
 
@@ -246,6 +476,7 @@ class ReceiptPair(BaseModel):
 @router.post("/plans/receipts")
 def create_receipts(pair: ReceiptPair):
     keys = [pair.request_id.hex + suffix for suffix in ("a", "b")]
+
     def create(read, write):
         existing = [read("plans", key) for key in keys]
         if all(existing):
@@ -256,6 +487,7 @@ def create_receipts(pair: ReceiptPair):
             validate_plan_destination(read, plan)
         for key, plan in zip(keys, (pair.first, pair.second)):
             write("plans", key, {"rows": installments(plan, plan.months)})
+
     atomic(local_enabled(), create)
     return {"ids": keys}
 
@@ -279,7 +511,26 @@ def revise_plan(key: str, index: int, plan: Plan, following: bool = False):
             if not series["rows"][pos].get("settled"):
                 series["rows"][pos] = row
         write("plans", key, series)
+
     atomic(local_enabled(), revise)
+    return {"id": key}
+
+
+@router.delete("/plans/{key}/{index}")
+def delete_plan_occurrence(key: str, index: int, following: bool = False):
+    def remove(read, write):
+        series = occurrence(read, key, index)
+        kept = []
+        for pos, row in enumerate(series["rows"]):
+            if pos == index or (following and pos > index and not row.get("settled")):
+                continue
+            kept.append(row)
+        if kept:
+            write("plans", key, {"rows": kept})
+        else:
+            write("plans", key, None)
+
+    atomic(local_enabled(), remove)
     return {"id": key}
 
 
@@ -304,18 +555,26 @@ def settle(key: str, index: int, payment: PlanSettlement):
         entry_id = token_hex(10)
         method = getattr(payment, "method", "debit")
         actual_amount = getattr(payment, "amount", None)
-        if actual_amount is not None and row["kind"] != "entrada":
-            raise HTTPException(422, "O valor recebido só se aplica a recebimentos.")
-        received_amount = actual_amount if actual_amount is not None else row["amount"]
+        effective_amount = actual_amount if actual_amount is not None else row["amount"]
         if row["kind"] == "entrada" and payment.day > datetime.now(ZoneInfo("America/Bahia")).date():
             raise HTTPException(422, "Informe a data em que o recebimento aconteceu.")
+        extras = {k: row[k] for k in ("notes", "tags", "scope", "quote_id") if row.get(k)}
         if method == "credit":
             from .cards import Purchase, record_purchase
             if row["kind"] == "entrada" or not payment.card:
                 raise HTTPException(422, "Selecione um cartão para registrar o gasto.")
-            purchase = Purchase(request_id="00000000-0000-0000-0000-000000000000",
-                                description=row["description"], category=row["category"],
-                                kind=row["kind"], day=payment.day, amount=row["amount"], installments=1)
+            purchase = Purchase(
+                request_id="00000000-0000-0000-0000-000000000000",
+                description=row["description"],
+                category=row["category"],
+                kind=row["kind"],
+                day=payment.day,
+                amount=effective_amount,
+                installments=1,
+                notes=row.get("notes"),
+                tags=row.get("tags") or [],
+                scope=row.get("scope") or "pessoal",
+            )
             record_purchase(read, write, payment.card, purchase, entry_id)
             row.update(method="credit", card=payment.card, account=None)
         else:
@@ -323,15 +582,61 @@ def settle(key: str, index: int, payment: PlanSettlement):
                 raise HTTPException(422, "Selecione a conta do pagamento ou recebimento.")
             require_account(read, payment.account)
             write("entries", entry_id, {
-                "description": row["description"], "category": row["category"], "kind": row["kind"],
-                "amount": received_amount, "account": payment.account, "day": payment.day.isoformat(),
+                "description": row["description"],
+                "category": row["category"],
+                "kind": row["kind"],
+                "amount": effective_amount,
+                "account": payment.account,
+                "day": payment.day.isoformat(),
+                **extras,
             })
             row.update(method="debit", account=payment.account, card=None)
         row["settled"] = entry_id
         row["settled_day"] = payment.day.isoformat()
-        row["settled_amount"] = received_amount
+        row["settled_amount"] = effective_amount
         write("plans", key, series)
+
     atomic(local_enabled(), pay)
+    return {"id": key}
+
+
+@router.post("/plans/{key}/{index}/unsettle")
+def unsettle(key: str, index: int):
+    def revert(read, write):
+        from .cards import remove_purchase_staged
+
+        pending = {}
+
+        def staged_read(kind, k):
+            if (kind, k) in pending:
+                return pending[kind, k]
+            return read(kind, k)
+
+        def staged_write(kind, k, value):
+            pending[kind, k] = value
+
+        series = staged_read("plans", key)
+        if series is None or not 0 <= index < len(series["rows"]):
+            raise HTTPException(404, "Parcela não encontrada.")
+        row = series["rows"][index]
+        settled_id = row.get("settled")
+        if not settled_id:
+            raise HTTPException(409, "Esta parcela não está liquidada.")
+
+        if staged_read("entries", settled_id) is not None:
+            staged_write("entries", settled_id, None)
+        elif staged_read("purchases", settled_id) is not None:
+            remove_purchase_staged(read, staged_read, staged_write, settled_id)
+
+        row.pop("settled", None)
+        row.pop("settled_day", None)
+        row.pop("settled_amount", None)
+        staged_write("plans", key, series)
+
+        for (kind, k), value in pending.items():
+            write(kind, k, value)
+
+    atomic(local_enabled(), revert)
     return {"id": key}
 
 
@@ -347,6 +652,243 @@ def set_budget(budget: Budget):
     key = hashlib.sha256(f"{budget.month}/{budget.category.casefold()}".encode()).hexdigest()
     atomic(local_enabled(), lambda read, write: write("budgets", key, budget.model_dump()))
     return {"id": key}
+
+
+@router.delete("/budgets/{identifier}")
+def delete_budget(identifier: str):
+    def remove(read, write):
+        if read("budgets", identifier) is None:
+            raise HTTPException(404, "Limite não encontrado.")
+        write("budgets", identifier, None)
+
+    atomic(local_enabled(), remove)
+    return {"id": identifier}
+
+
+class BudgetCopy(BaseModel):
+    source_month: str = Field(pattern=r"^\d{4}-(0[1-9]|1[0-2])$")
+    target_month: str = Field(pattern=r"^\d{4}-(0[1-9]|1[0-2])$")
+    overwrite: bool = False
+
+
+@router.post("/budgets/copy")
+def copy_budgets(payload: BudgetCopy):
+    if payload.source_month == payload.target_month:
+        raise HTTPException(422, "Escolha meses diferentes para copiar.")
+
+    def copy(read, write):
+        all_budgets = read("budgets", None)
+        source_items = [b for b in all_budgets.values() if b.get("month") == payload.source_month]
+        count = 0
+        for item in source_items:
+            key = hashlib.sha256(f"{payload.target_month}/{item['category'].casefold()}".encode()).hexdigest()
+            if not payload.overwrite and key in all_budgets:
+                continue
+            write("budgets", key, {
+                "category": item["category"],
+                "month": payload.target_month,
+                "amount": item["amount"],
+            })
+            count += 1
+        return {"count": count}
+
+    return atomic(local_enabled(), copy)
+
+
+class Goal(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    name: str = Field(min_length=1, max_length=80)
+    target: int = Field(strict=True, gt=0, le=99999999999)
+    current: int = Field(default=0, strict=True, ge=0, le=99999999999)
+    deadline: date | None = None
+    account: str | None = Field(default=None, pattern=r"^[A-Za-z0-9]{20}$")
+    notes: str | None = Field(default=None, max_length=300)
+    archived: bool = False
+
+
+class GoalContribution(BaseModel):
+    amount: int = Field(strict=True, ge=-99999999999, le=99999999999)
+    day: date | None = None
+    from_account: str | None = Field(default=None, pattern=r"^[A-Za-z0-9]{20}$")
+    record_transfer: bool = False
+
+    @model_validator(mode="after")
+    def non_zero(self):
+        if self.amount == 0:
+            raise ValueError("Informe um valor diferente de zero.")
+        return self
+
+
+@router.post("/goals", status_code=201)
+def create_goal(goal: Goal):
+    key = token_hex(10)
+
+    def record(read, write):
+        if goal.account:
+            require_account(read, goal.account)
+        data = goal.model_dump(mode="json")
+        write("goals", key, data)
+        return {**data, "id": key}
+
+    return atomic(local_enabled(), record)
+
+
+@router.put("/goals/{identifier}")
+def update_goal(identifier: str, goal: Goal):
+    def record(read, write):
+        existing = read("goals", identifier)
+        if existing is None:
+            raise HTTPException(404, "Meta não encontrada.")
+        if goal.account:
+            require_account(read, goal.account, (existing.get("account"),))
+        data = goal.model_dump(mode="json")
+        write("goals", identifier, data)
+        return {**data, "id": identifier}
+
+    return atomic(local_enabled(), record)
+
+
+@router.delete("/goals/{identifier}")
+def delete_goal(identifier: str):
+    def remove(read, write):
+        if read("goals", identifier) is None:
+            raise HTTPException(404, "Meta não encontrada.")
+        write("goals", identifier, None)
+
+    atomic(local_enabled(), remove)
+    return {"id": identifier}
+
+
+@router.post("/goals/{identifier}/contribute")
+def contribute_goal(identifier: str, contribution: GoalContribution):
+    def apply(read, write):
+        goal = read("goals", identifier)
+        if goal is None:
+            raise HTTPException(404, "Meta não encontrada.")
+        next_current = goal.get("current", 0) + contribution.amount
+        if next_current < 0:
+            raise HTTPException(422, "O resgate não pode exceder o valor acumulado na meta.")
+        updated_goal = {**goal, "current": next_current}
+
+        should_transfer = (
+            contribution.record_transfer
+            and contribution.from_account
+            and goal.get("account")
+            and contribution.from_account != goal["account"]
+        )
+        if should_transfer:
+            require_account(read, contribution.from_account)
+            require_account(read, goal["account"])
+            origin = contribution.from_account if contribution.amount > 0 else goal["account"]
+            dest = goal["account"] if contribution.amount > 0 else contribution.from_account
+            tx_day = (contribution.day or datetime.now(ZoneInfo("America/Bahia")).date()).isoformat()
+            write("entries", token_hex(10), {
+                "account": origin,
+                "destination": dest,
+                "kind": "transferência",
+                "category": "Metas",
+                "day": tx_day,
+                "description": ("Aporte · " if contribution.amount > 0 else "Resgate · ") + goal["name"],
+                "amount": abs(contribution.amount),
+            })
+
+        write("goals", identifier, updated_goal)
+        return {**updated_goal, "id": identifier}
+
+    return atomic(local_enabled(), apply)
+
+
+class CategoryRule(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    pattern: str = Field(min_length=1, max_length=80)
+    category: str = Field(min_length=1, max_length=60)
+    kind: Literal["entrada", "fixo", "variável"] | None = None
+    scope: EntryScope | None = None
+    tags: list[str] = Field(default_factory=list)
+
+    @field_validator("tags", mode="before")
+    @classmethod
+    def normalize_tags(cls, value):
+        return _clean_tags(value)
+
+
+@router.post("/rules", status_code=201)
+def create_rule(rule: CategoryRule):
+    key = token_hex(10)
+
+    def record(read, write):
+        data = rule.model_dump(mode="json")
+        write("rules", key, data)
+        return {**data, "id": key}
+
+    return atomic(local_enabled(), record)
+
+
+@router.put("/rules/{identifier}")
+def update_rule(identifier: str, rule: CategoryRule):
+    def record(read, write):
+        if read("rules", identifier) is None:
+            raise HTTPException(404, "Regra não encontrada.")
+        data = rule.model_dump(mode="json")
+        write("rules", identifier, data)
+        return {**data, "id": identifier}
+
+    return atomic(local_enabled(), record)
+
+
+@router.delete("/rules/{identifier}")
+def delete_rule(identifier: str):
+    def remove(read, write):
+        if read("rules", identifier) is None:
+            raise HTTPException(404, "Regra não encontrada.")
+        write("rules", identifier, None)
+
+    atomic(local_enabled(), remove)
+    return {"id": identifier}
+
+
+def _match_rule(description: str, rules: list[dict]) -> dict | None:
+    needle = description.casefold()
+    for rule in rules:
+        pattern = (rule.get("pattern") or "").strip().casefold()
+        if pattern and pattern in needle:
+            return rule
+    return None
+
+
+@router.post("/rules/apply")
+def apply_rules():
+    def apply(read, write):
+        rules_list = list(read("rules", None).values())
+        if not rules_list:
+            return {"updated": 0}
+        entries = read("entries", None)
+        purchases = read("purchases", None)
+        updated = 0
+        for source_name, records in (("entries", entries), ("purchases", purchases)):
+            for rec_id, rec in records.items():
+                if rec.get("invoice") or rec.get("kind") == "transferência":
+                    continue
+                if (rec.get("category") or "Sem categoria") != "Sem categoria":
+                    continue
+                matched = _match_rule(rec.get("description", ""), rules_list)
+                if not matched:
+                    continue
+                next_rec = {**rec, "category": matched["category"]}
+                if matched.get("kind") and not (source_name == "purchases" and matched["kind"] == "entrada"):
+                    next_rec["kind"] = matched["kind"]
+                if matched.get("scope"):
+                    if matched["scope"] == "pessoal":
+                        next_rec.pop("scope", None)
+                    else:
+                        next_rec["scope"] = matched["scope"]
+                if matched.get("tags"):
+                    next_rec["tags"] = _clean_tags([*(next_rec.get("tags") or []), *matched["tags"]])
+                write(source_name, rec_id, next_rec)
+                updated += 1
+        return {"updated": updated}
+
+    return atomic(local_enabled(), apply)
 
 
 class ImportedEntry(Entry):
@@ -365,19 +907,53 @@ def import_entries(rows: list[ImportedEntry]):
         for row in rows:
             key = hashlib.sha256(f"import/{row.account}/{row.reference}".encode()).hexdigest()
             if key not in pending and read("entries", key) is None and read("purchases", key) is None:
-                pending[key] = row.model_dump(mode="json")
+                pending[key] = _dump_entry_fields(row)
         for key, entry in pending.items():
             write("entries", key, entry)
         return {"count": len(pending)}
+
     return atomic(local_enabled(), commit)
 
 
 class StatementFile(BaseModel):
     text: str = Field(min_length=1, max_length=2000000)
     format: Literal["csv", "ofx"]
+    target: Literal["bank", "card"] = "bank"
 
 
 @router.post("/imports/preview")
 def preview_statement(file: StatementFile):
     from .statement import parse_statement
-    return parse_statement(file.text, file.format == "ofx")
+    return parse_statement(file.text, file.format == "ofx", card_mode=file.target == "card")
+
+
+class SmartEntryRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    text: str = Field(min_length=2, max_length=500)
+
+
+@router.post("/ai/parse-entry")
+def parse_smart_entry(request: Request, payload: SmartEntryRequest):
+    enforce_rate_limit(request, "finance-ai-parse", limit=30, window_seconds=60)
+    from ..services.gemini_service import interpretar_lancamento_financeiro
+
+    data = ledger()
+    active_accounts = [a for a in data.get("accounts", []) if not a.get("archived")]
+    cards_list = data.get("cards", [])
+    rules_list = data.get("rules", [])
+    categories = sorted({
+        "Alimentação", "Moradia", "Transporte", "Saúde", "Lazer", "Assinaturas",
+        "Educação", "Compras", "Salário", "Serviços", "Investimentos",
+        *(b.get("category", "") for b in data.get("budgets", []) if b.get("category")),
+        *(e.get("category", "") for e in data.get("entries", []) if e.get("category") and e.get("category") != "Sem categoria"),
+        *(p.get("category", "") for p in data.get("purchases", []) if p.get("category") and p.get("category") != "Sem categoria"),
+    })
+    today = datetime.now(ZoneInfo("America/Bahia")).date().isoformat()
+    return interpretar_lancamento_financeiro(
+        payload.text,
+        accounts=active_accounts,
+        cards=cards_list,
+        categories=categories,
+        rules=rules_list,
+        today=today,
+    )

@@ -17,11 +17,15 @@ def connection():
         yield conn
 
 
+COLLECTIONS = ("accounts", "entries", "plans", "budgets", "cards", "purchases", "invoices", "goals", "rules")
+
+
 def read():
-    result = {"accounts": [], "entries": [], "plans": [], "budgets": [], "cards": [], "purchases": [], "invoices": []}
+    result = {name: [] for name in COLLECTIONS}
     with connection() as conn:
         for identifier, kind, payload in conn.execute("SELECT id, kind, payload FROM ledger ORDER BY rowid"):
-            result[kind].append({**json.loads(payload), "id": identifier})
+            if kind in result:
+                result[kind].append({**json.loads(payload), "id": identifier})
     return result
 
 

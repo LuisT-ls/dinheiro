@@ -250,8 +250,12 @@ export function parseClientRequest(mensagem: string): Promise<AIInterpretation> 
   });
 }
 
+export type AccountType = 'checking' | 'wallet' | 'savings' | 'investment' | 'benefits';
+export type EntryScope = 'pessoal' | 'profissional';
+
 export interface BankAccount {
   archived?: boolean;
+  type?: AccountType;
   id: string;
   name: string;
   opening: number;
@@ -262,6 +266,13 @@ export interface LedgerEntry {
   card?: string;
   category?: string;
   reference?: string;
+  notes?: string;
+  tags?: string[];
+  scope?: EntryScope;
+  quote_id?: string;
+  installments?: number;
+  installmentNumber?: number;
+  originalAmount?: number;
   id: string;
   account: string;
   day: string;
@@ -271,7 +282,57 @@ export interface LedgerEntry {
   amount: number;
 }
 
-export const getLedger = () => request<{ accounts: BankAccount[]; entries: LedgerEntry[]; storage?: string; plans: PlanSeries[]; budgets: CategoryBudget[]; cards: CreditCard[]; purchases: CardPurchase[]; invoices: CardInvoice[] }>('/finance');
+export interface FinancialGoal {
+  id: string;
+  name: string;
+  target: number;
+  current: number;
+  deadline?: string | null;
+  account?: string | null;
+  notes?: string | null;
+  archived?: boolean;
+}
+
+export interface CategoryRule {
+  id: string;
+  pattern: string;
+  category: string;
+  kind?: 'entrada' | 'fixo' | 'variável' | null;
+  scope?: EntryScope | null;
+  tags?: string[];
+}
+
+export interface SmartEntrySuggestion {
+  description: string;
+  amount: number | null;
+  kind: 'entrada' | 'fixo' | 'variável';
+  method: 'debit' | 'credit';
+  category: string;
+  day: string;
+  installments: number;
+  account: string | null;
+  card: string | null;
+  scope: EntryScope;
+  tags: string[];
+  confidence: 'high' | 'medium' | 'low';
+  source: 'gemini' | 'local';
+}
+
+export interface FinanceLedger {
+  accounts: BankAccount[];
+  entries: LedgerEntry[];
+  storage?: string;
+  plans: PlanSeries[];
+  budgets: CategoryBudget[];
+  cards: CreditCard[];
+  purchases: CardPurchase[];
+  invoices: CardInvoice[];
+  goals: FinancialGoal[];
+  rules: CategoryRule[];
+}
+
+export const getLedger = () => request<FinanceLedger>('/finance');
+export const exportFinanceBackup = () => request<Record<string, unknown>>('/finance/export');
 export const addAccount = (account: Omit<BankAccount, 'id'>) =>
   request<BankAccount>('/finance/accounts', { method: 'POST', body: JSON.stringify(account) });
 export const addEntry = (entry: Omit<LedgerEntry, 'id'>) =>
@@ -286,18 +347,63 @@ export function removeAccountData(id: string, keepAccount: boolean) {
   return request(path, { method: 'DELETE' });
 }
 
+export function deleteEntry(id: string) {
+  return request<{ id: string }>('/finance/entries/' + encodeURIComponent(id), { method: 'DELETE' });
+}
+
+export function deleteCardPurchase(id: string) {
+  return request<{ id: string }>('/finance/cards/purchases/' + encodeURIComponent(id), { method: 'DELETE' });
+}
+
+export function parseSmartEntry(text: string) {
+  return request<SmartEntrySuggestion>('/finance/ai/parse-entry', {
+    method: 'POST',
+    body: JSON.stringify({ text }),
+  });
+}
+
 export interface PlanRow {
-  estimated?: boolean; settled_day?: string; settled_amount?: number;
-  method?: "debit" | "credit"; account?: string | null; card?: string | null;
-  description: string; category: string; day: string; kind: 'entrada' | 'fixo' | 'variável'; amount: number; settled?: string;
+  estimated?: boolean;
+  settled_day?: string;
+  settled_amount?: number;
+  method?: 'debit' | 'credit';
+  account?: string | null;
+  card?: string | null;
+  notes?: string | null;
+  tags?: string[];
+  scope?: EntryScope;
+  quote_id?: string | null;
+  description: string;
+  category: string;
+  day: string;
+  kind: 'entrada' | 'fixo' | 'variável';
+  amount: number;
+  settled?: string;
 }
 export interface PlanSeries { id: string; rows: PlanRow[] }
 export interface CategoryBudget { id: string; category: string; month: string; amount: number }
 
-export function financeAction<T = unknown>(path: string, payload: unknown, method = 'POST') {
-  return request<T>('/finance/' + path, { method, body: JSON.stringify(payload) });
+export function financeAction<T = unknown>(path: string, payload?: unknown, method = 'POST') {
+  return request<T>('/finance/' + path, {
+    method,
+    ...(payload !== undefined ? { body: JSON.stringify(payload) } : {}),
+  });
 }
 
 export interface CreditCard { id: string; account?: string | null; name: string; limit: number; used: number; closing: number; due: number }
-export interface CardPurchase { id: string; card: string; day: string; first_closing: string; description: string; category: string; amount: number; installments: number; kind: 'fixo' | 'variável' }
+export interface CardPurchase {
+  id: string;
+  card: string;
+  day: string;
+  first_closing: string;
+  description: string;
+  category: string;
+  amount: number;
+  installments: number;
+  kind: 'fixo' | 'variável';
+  notes?: string;
+  tags?: string[];
+  scope?: EntryScope;
+  reference?: string;
+}
 export interface CardInvoice { id: string; card: string; closing: string; due: string; amount: number; paid?: string; account?: string }
