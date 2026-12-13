@@ -781,3 +781,302 @@ export function computeBudgetRollover(
   return prevBudget.amount - prevSpent;
 }
 
+// ---- 11. Interactive Loan Amortization & Refinance Simulator ----
+
+export function addMonthsLabel(todayIso: string, months: number): string {
+  if (months <= 0) return 'Quitado';
+  const [y, m] = todayIso.split('-').map(Number);
+  const total = y * 12 + (m - 1) + months;
+  const ny = Math.floor(total / 12);
+  const nm = (total % 12) + 1;
+  return `${String(nm).padStart(2, '0')}/${ny}`;
+}
+
+function runSingleLoanLoop(balance: number, monthlyRatePct: number, monthlyPayment: number) {
+  let rem = Math.max(0, Math.round(balance));
+  const rate = Math.max(0, monthlyRatePct) / 100;
+  const pmt = Math.max(1, Math.round(monthlyPayment));
+  let months = 0;
+  let totalInterest = 0;
+  let totalPaid = 0;
+  const maxMonths = 360;
+  while (rem > 0 && months < maxMonths) {
+    months += 1;
+    const interest = Math.round(rem * rate);
+    rem += interest;
+    totalInterest += interest;
+    const pay = Math.min(rem, pmt);
+    rem -= pay;
+    totalPaid += pay;
+  }
+  return { months, totalInterest, totalPaid, capped: rem > 0 };
+}
+
+function pricePmt(principal: number, monthlyRatePct: number, months: number): number {
+  const n = Math.max(1, Math.round(months));
+  if (principal <= 0) return 0;
+  const r = Math.max(0, monthlyRatePct) / 100;
+  if (r === 0) return Math.ceil(principal / n);
+  const factor = Math.pow(1 + r, n);
+  return Math.round((principal * (r * factor)) / (factor - 1));
+}
+
+export interface LoanAmortizationResult {
+  baseline: { months: number; totalInterest: number; payoffLabel: string; capped: boolean };
+  reduceTerm: {
+    months: number;
+    monthsSaved: number;
+    totalInterest: number;
+    interestSaved: number;
+    payoffLabel: string;
+    capped: boolean;
+  };
+  reducePayment: {
+    newMonthlyPayment: number;
+    monthlyRelief: number;
+    totalInterest: number;
+    interestSaved: number;
+  };
+}
+
+export function simulateLoanAmortization(
+  debt: Pick<DebtItem, 'balance' | 'interest_rate_monthly' | 'min_payment'>,
+  extraMonthlyCents: number,
+  lumpSumCents: number,
+  todayIso: string,
+): LoanAmortizationResult {
+  const base = runSingleLoanLoop(debt.balance, debt.interest_rate_monthly, debt.min_payment);
+  const afterLump = Math.max(0, debt.balance - Math.max(0, lumpSumCents));
+  const termSim = runSingleLoanLoop(afterLump, debt.interest_rate_monthly, debt.min_payment + Math.max(0, extraMonthlyCents));
+
+  const newPmt = afterLump > 0 ? pricePmt(afterLump, debt.interest_rate_monthly, Math.max(1, base.months)) : 0;
+  const paySim = afterLump > 0 ? runSingleLoanLoop(afterLump, debt.interest_rate_monthly, Math.max(1, newPmt)) : { months: 0, totalInterest: 0, totalPaid: 0, capped: false };
+
+  return {
+    baseline: {
+      months: base.months,
+      totalInterest: base.totalInterest,
+      payoffLabel: addMonthsLabel(todayIso, base.months),
+      capped: base.capped,
+    },
+    reduceTerm: {
+      months: termSim.months,
+      monthsSaved: Math.max(0, base.months - termSim.months),
+      totalInterest: termSim.totalInterest,
+      interestSaved: Math.max(0, base.totalInterest - termSim.totalInterest),
+      payoffLabel: addMonthsLabel(todayIso, termSim.months),
+      capped: termSim.capped,
+    },
+    reducePayment: {
+      newMonthlyPayment: newPmt,
+      monthlyRelief: Math.max(0, debt.min_payment - newPmt),
+      totalInterest: paySim.totalInterest,
+      interestSaved: Math.max(0, base.totalInterest - paySim.totalInterest),
+    },
+  };
+}
+
+export interface LoanRefinanceResult {
+  currentMonths: number;
+  currentInterest: number;
+  newMonthlyPayment: number;
+  monthlyDiff: number;
+  newTotalCostOverPrincipal: number;
+  netSavings: number;
+  breakEvenMonths: number;
+  worthIt: boolean;
+}
+
+export function simulateLoanRefinance(
+  debt: Pick<DebtItem, 'balance' | 'interest_rate_monthly' | 'min_payment'>,
+  newMonthlyRatePct: number,
+  feesCents: number,
+): LoanRefinanceResult {
+  const base = runSingleLoanLoop(debt.balance, debt.interest_rate_monthly, debt.min_payment);
+  const n = Math.max(1, base.months);
+  const cleanFees = Math.max(0, Math.round(feesCents));
+  const newPrincipal = debt.balance + cleanFees;
+  const newPmt = pricePmt(newPrincipal, Math.max(0, newMonthlyRatePct), n);
+  const newSim = runSingleLoanLoop(newPrincipal, Math.max(0, newMonthlyRatePct), Math.max(1, newPmt));
+  const newTotalCostOverPrincipal = Math.max(0, newSim.totalPaid - debt.balance);
+  const netSavings = base.totalInterest - newTotalCostOverPrincipal;
+  const monthlyDiff = debt.min_payment - newPmt;
+  const breakEvenMonths = cleanFees > 0 && monthlyDiff > 0 ? Math.ceil(cleanFees / monthlyDiff) : 0;
+
+  return {
+    currentMonths: n,
+    currentInterest: base.totalInterest,
+    newMonthlyPayment: newPmt,
+    monthlyDiff,
+    newTotalCostOverPrincipal,
+    netSavings,
+    breakEvenMonths,
+    worthIt: netSavings > 0,
+  };
+}
+
+// ---- 12. Daily / Weekly Safe-to-Spend Budget ----
+
+export interface DailyBudgetSummary {
+  dailyAllowance: number;
+  remainingToday: number;
+  spentToday: number;
+  weeklyRemaining: number;
+  daysLeftInMonth: number;
+  status: 'comfortable' | 'tight' | 'over';
+}
+
+export function computeDailyBudget(params: {
+  projectedFreeMonth: number;
+  spentVariableToday: number;
+  todayIso: string;
+}): DailyBudgetSummary {
+  const { projectedFreeMonth, spentVariableToday, todayIso } = params;
+  const [y, m, d] = todayIso.split('-').map(Number);
+  const daysInMonth = new Date(y, m, 0).getDate();
+  const daysLeftInMonth = Math.max(1, daysInMonth - d + 1);
+  const freeAtStartOfToday = projectedFreeMonth + Math.max(0, spentVariableToday);
+  const dailyAllowance = freeAtStartOfToday > 0 ? Math.floor(freeAtStartOfToday / daysLeftInMonth) : 0;
+  const remainingToday = dailyAllowance - Math.max(0, spentVariableToday);
+  const weekDays = Math.min(7, daysLeftInMonth);
+  const weeklyRemaining = projectedFreeMonth > 0 ? Math.min(projectedFreeMonth, dailyAllowance * weekDays) : 0;
+
+  const status: DailyBudgetSummary['status'] =
+    projectedFreeMonth <= 0 || remainingToday < 0
+      ? 'over'
+      : dailyAllowance < 3500
+        ? 'tight'
+        : 'comfortable';
+
+  return {
+    dailyAllowance,
+    remainingToday,
+    spentToday: Math.max(0, spentVariableToday),
+    weeklyRemaining,
+    daysLeftInMonth,
+    status,
+  };
+}
+
+// ---- 13. "Can I Buy This?" Purchase Impact Simulator ----
+
+export interface PurchaseImpactResult {
+  installmentAmount: number;
+  firstMonthHit: number;
+  projectedFreeAfter: number;
+  budgetImpact: {
+    category: string;
+    limit: number;
+    spentAfter: number;
+    pctAfter: number;
+    exceeded: boolean;
+  } | null;
+  debtImpact: {
+    hasDebts: boolean;
+    monthsDelayed: number;
+    extraInterestCents: number;
+  };
+  verdict: 'go' | 'caution' | 'stop';
+  summary: string;
+}
+
+export function simulatePurchaseImpact(params: {
+  amountCents: number;
+  installments: number;
+  paymentMethod: 'credit' | 'debit';
+  category?: string;
+  projectedFreeMonth: number;
+  monthlySurplusForDebt: number;
+  categoryBudget?: { category: string; limit: number; spent: number } | null;
+  activeDebts: DebtItem[];
+  strategy?: 'avalanche' | 'snowball';
+}): PurchaseImpactResult {
+  const {
+    amountCents,
+    installments,
+    paymentMethod,
+    projectedFreeMonth,
+    monthlySurplusForDebt,
+    categoryBudget,
+    activeDebts,
+    strategy = 'avalanche',
+  } = params;
+  const inst = paymentMethod === 'credit' ? Math.max(1, Math.min(48, Math.round(installments))) : 1;
+  const installmentAmount = Math.ceil(Math.max(0, amountCents) / inst);
+  const firstMonthHit = paymentMethod === 'credit' ? installmentAmount : Math.max(0, amountCents);
+  const projectedFreeAfter = projectedFreeMonth - firstMonthHit;
+
+  const budgetImpact = categoryBudget
+    ? (() => {
+        const spentAfter = categoryBudget.spent + firstMonthHit;
+        const pctAfter = categoryBudget.limit > 0 ? Math.round((spentAfter / categoryBudget.limit) * 100) : 0;
+        return {
+          category: categoryBudget.category,
+          limit: categoryBudget.limit,
+          spentAfter,
+          pctAfter,
+          exceeded: spentAfter > categoryBudget.limit,
+        };
+      })()
+    : null;
+
+  // Compute debt opportunity cost: compare putting this money into top debt vs spending it
+  const validDebts = activeDebts.filter((d) => d.balance > 0);
+  let monthsDelayed = 0;
+  let extraInterestCents = 0;
+
+  if (validDebts.length > 0 && amountCents > 0) {
+    const baseExtra = Math.max(0, monthlySurplusForDebt);
+    const simWithoutPurchase = simulateDebtPayoff(validDebts, baseExtra, strategy);
+
+    // Opportunity cost: diverting `amountCents` from extra debt payoff (lump-sum equivalent on priority debt)
+    const ranked = [...validDebts].sort((a, b) =>
+      strategy === 'snowball'
+        ? a.balance - b.balance
+        : b.interest_rate_monthly - a.interest_rate_monthly || a.balance - b.balance,
+    );
+    const withAmortization = ranked.map((d, idx) =>
+      idx === 0 ? { ...d, balance: Math.max(0, d.balance - amountCents) } : { ...d },
+    );
+    const simIfAmortizedInstead = simulateDebtPayoff(withAmortization, baseExtra, strategy);
+
+    monthsDelayed = Math.max(0, simWithoutPurchase.months - simIfAmortizedInstead.months);
+    extraInterestCents = Math.max(0, simWithoutPurchase.totalInterest - simIfAmortizedInstead.totalInterest);
+  }
+
+  let verdict: PurchaseImpactResult['verdict'] = 'go';
+  let summary = 'Cabe no seu orçamento atual sem comprometer o saldo projetado do mês.';
+
+  if (projectedFreeAfter < 0) {
+    verdict = 'stop';
+    summary = 'Essa compra deixa seu saldo projetado negativo até o fim do mês.';
+  } else if (budgetImpact?.exceeded) {
+    verdict = 'stop';
+    summary = `Estoura o limite mensal de ${budgetImpact.category} (${budgetImpact.pctAfter}%).`;
+  } else if (monthsDelayed >= 3) {
+    verdict = 'stop';
+    summary = `Se usar esse valor para amortizar empréstimos em vez de comprar agora, você corta ${monthsDelayed} meses de dívida.`;
+  } else if (monthsDelayed >= 1 || projectedFreeAfter < 30000 || (inst >= 6 && validDebts.length > 0)) {
+    verdict = 'caution';
+    summary =
+      monthsDelayed >= 1
+        ? `Cabe no mês, mas atrasa a quitação dos seus empréstimos em ${monthsDelayed} mês(es) e custa juros extras.`
+        : 'Cabe no caixa, mas reduz sua margem de segurança para imprevistos.';
+  }
+
+  return {
+    installmentAmount,
+    firstMonthHit,
+    projectedFreeAfter,
+    budgetImpact,
+    debtImpact: {
+      hasDebts: validDebts.length > 0,
+      monthsDelayed,
+      extraInterestCents,
+    },
+    verdict,
+    summary,
+  };
+}
+
+

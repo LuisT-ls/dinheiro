@@ -15,7 +15,12 @@
     type OpenFinanceStatus,
     type SinkingFund,
   } from './api';
-  import { simulateDebtPayoff, simulateFire } from './analytics';
+  import {
+    simulateDebtPayoff,
+    simulateFire,
+    simulateLoanAmortization,
+    simulateLoanRefinance,
+  } from './analytics';
   import { assetClassLabels, DEFAULT_FX_RATES, hideValues, money, toBrlCents } from './finance';
   import { exportJsonBackup } from './financeExport';
   import { currencyInput } from './currencyInput';
@@ -113,6 +118,27 @@
     const rem = Math.max(0, f.target_amount - f.saved_amount);
     return s + Math.ceil(rem / monthsToDue(f.due_date));
   }, 0);
+
+  // ---- Interactive Single-Loan Amortization & Refinance Simulator ----
+  let simDebtId = '';
+  let simLumpSum: number | undefined = 0;
+  let showRefi = false;
+  let refiRatePct = 1.5;
+  let refiFees: number | undefined = 0;
+
+  $: activeDebtsList = debts.filter((d) => d.balance > 0);
+  $: if (activeDebtsList.length && !activeDebtsList.some((d) => d.id === simDebtId)) {
+    const top = [...activeDebtsList].sort((a, b) => b.interest_rate_monthly - a.interest_rate_monthly)[0];
+    simDebtId = top?.id || '';
+    refiRatePct = top ? Math.max(0.5, Number((top.interest_rate_monthly * 0.65).toFixed(2))) : 1.5;
+  }
+  $: simDebt = activeDebtsList.find((d) => d.id === simDebtId) || null;
+  $: amortSim = simDebt
+    ? simulateLoanAmortization(simDebt, Math.round(extraMonthly * 100), Math.round((simLumpSum || 0) * 100), today)
+    : null;
+  $: refiSim = simDebt
+    ? simulateLoanRefinance(simDebt, refiRatePct, Math.round((refiFees || 0) * 100))
+    : null;
 
   // ---- Open Finance & Backup Restore ----
   let openFinance: OpenFinanceStatus | null = null;
@@ -477,6 +503,89 @@
             </small>
           </article>
         </div>
+
+        {#if simDebt && amortSim}
+          <div class="amort-panel">
+            <div class="amort-head">
+              <div>
+                <h4>🧮 Simulador “E se eu amortizar agora?” · Reduzir Prazo vs. Parcela</h4>
+                <small>Teste um aporte pontual (13º, férias, freela) combinado com seu aporte extra mensal de <b>R$ {extraMonthly.toLocaleString('pt-BR')}/mês</b>.</small>
+              </div>
+              <button type="button" class="mini-btn" on:click={() => (showRefi = !showRefi)}>
+                🔄 {showRefi ? 'Ocultar portabilidade' : 'Simular portabilidade / taxa menor'}
+              </button>
+            </div>
+
+            <div class="two-col">
+              <label>
+                Empréstimo simulado
+                <select bind:value={simDebtId} on:change={() => {
+                  const found = activeDebtsList.find((d) => d.id === simDebtId);
+                  if (found) refiRatePct = Math.max(0.5, Number((found.interest_rate_monthly * 0.65).toFixed(2)));
+                }}>
+                  {#each activeDebtsList as d}
+                    <option value={d.id}>{d.name} ({d.interest_rate_monthly}% a.m. · {money(d.balance, $hideValues)})</option>
+                  {/each}
+                </select>
+              </label>
+              <label>
+                Aporte pontual extra (13º / férias / freela — R$)
+                <input type="text" inputmode="numeric" placeholder="R$ 0,00" use:currencyInput={{ value: simLumpSum, change: (v) => (simLumpSum = v), min: 0, max: 999999999.99 }} />
+              </label>
+            </div>
+
+            <div class="compare-grid">
+              <article class="mini-kpi term-kpi">
+                <small>🚀 Reduzir Prazo (mantém parcela, corta meses e juros)</small>
+                <strong>
+                  {amortSim.reduceTerm.capped ? '360+ meses' : `${amortSim.reduceTerm.months} meses`}
+                  {#if !amortSim.reduceTerm.capped} · {amortSim.reduceTerm.payoffLabel}{/if}
+                </strong>
+                <small>
+                  Corta <b data-flow="income">{amortSim.reduceTerm.monthsSaved} mês(es)</b> (antes {amortSim.baseline.payoffLabel})
+                  · Economiza <b data-flow="income">{money(amortSim.reduceTerm.interestSaved, $hideValues)}</b> em juros
+                </small>
+              </article>
+              <article class="mini-kpi">
+                <small>🪶 Reduzir Parcela (alívio imediato no mês com o aporte pontual)</small>
+                <strong>{money(amortSim.reducePayment.newMonthlyPayment, $hideValues)}/mês</strong>
+                <small>
+                  Alívio mensal de <b data-flow="income">{money(amortSim.reducePayment.monthlyRelief, $hideValues)}/mês</b>
+                  · Economiza <b>{money(amortSim.reducePayment.interestSaved, $hideValues)}</b> em juros
+                </small>
+              </article>
+            </div>
+
+            {#if showRefi && refiSim}
+              <div class="refi-box">
+                <h5>🔄 Simulador de Portabilidade / Refinanciamento ({simDebt.name})</h5>
+                <div class="two-col">
+                  <label>
+                    Nova taxa oferecida (% ao mês · atual {simDebt.interest_rate_monthly}%)
+                    <input type="number" step="0.05" min="0" max="50" bind:value={refiRatePct} />
+                  </label>
+                  <label>
+                    Custos / IOF / taxas da troca (R$, opcional)
+                    <input type="text" inputmode="numeric" placeholder="R$ 0,00" use:currencyInput={{ value: refiFees, change: (v) => (refiFees = v), min: 0, max: 999999999.99 }} />
+                  </label>
+                </div>
+                <div class="refi-verdict" class:good={refiSim.worthIt}>
+                  <div>
+                    <strong>{refiSim.worthIt ? '✅ Vale a pena fazer portabilidade!' : '⚠ Não compensa com esses números'}</strong>
+                    <small>
+                      Nova parcela estimada: <b>{money(refiSim.newMonthlyPayment, $hideValues)}/mês</b>
+                      ({refiSim.monthlyDiff >= 0 ? `−${money(refiSim.monthlyDiff, $hideValues)}` : `+${money(Math.abs(refiSim.monthlyDiff), $hideValues)}`}/mês)
+                      {#if refiSim.breakEvenMonths > 0} · Paga o custo em {refiSim.breakEvenMonths} mês(es){/if}
+                    </small>
+                  </div>
+                  <strong data-flow={refiSim.worthIt ? 'income' : 'expense'}>
+                    {refiSim.netSavings >= 0 ? `Economia líquida ${money(refiSim.netSavings, $hideValues)}` : `Custo extra ${money(Math.abs(refiSim.netSavings), $hideValues)}`}
+                  </strong>
+                </div>
+              </div>
+            {/if}
+          </div>
+        {/if}
       </div>
     {/if}
 
@@ -847,6 +956,15 @@
   .pill { display: inline-block; font-size: .7rem; font-weight: 700; padding: .1rem .5rem; border-radius: 99px; background: var(--soft); color: var(--muted); }
   .pill-ok { background: var(--finance-income-soft); color: var(--finance-income); }
   .sim-box { background: var(--soft); border: 1px solid var(--line); border-radius: 14px; padding: 1rem; margin: 1rem 0; display: grid; gap: .8rem; }
+  .amort-panel { margin-top: .35rem; padding-top: .9rem; border-top: 1px dashed var(--line); display: grid; gap: .75rem; }
+  .amort-head { display: flex; align-items: flex-start; justify-content: space-between; gap: .6rem; flex-wrap: wrap; }
+  .amort-head h4 { font-size: .95rem; font-weight: 750; }
+  .mini-btn { padding: .35rem .65rem; font-size: .76rem; }
+  .term-kpi { border-left: 3px solid #4940bb; }
+  .refi-box { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: .9rem; display: grid; gap: .65rem; }
+  .refi-box h5 { font-size: .88rem; font-weight: 750; }
+  .refi-verdict { display: flex; align-items: center; justify-content: space-between; gap: .75rem; flex-wrap: wrap; padding: .7rem .85rem; border-radius: 10px; background: var(--finance-expense-soft); }
+  .refi-verdict.good { background: var(--finance-income-soft); }
   .slider-label, .fire-controls label { display: grid; gap: .35rem; font-size: .84rem; }
   .fire-controls { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 1rem; margin-top: 1rem; background: var(--soft); padding: 1rem; border-radius: 14px; }
   .svg-scroll { overflow-x: auto; margin-top: 1rem; }

@@ -9,7 +9,7 @@
   import Cards from '$lib/Cards.svelte';
   import Planning from '$lib/Planning.svelte';
   import Wealth from '$lib/Wealth.svelte';
-  import { onMount, tick } from 'svelte';
+  import { onDestroy, onMount, tick } from 'svelte';
   import {
     addAccount,
     addEntry,
@@ -64,7 +64,8 @@
     taxCategoryLabels,
     type ExpenseBasis,
   } from '$lib/finance';
-  import { computeRunway } from '$lib/analytics';
+  import { computeDailyBudget, computeRunway, simulatePurchaseImpact } from '$lib/analytics';
+  import { isVoiceSupported, startVoiceRecognition, type VoiceSession } from '$lib/voiceInput';
   import { exportJsonBackup, exportStatementCsv, exportStatementPdf } from '$lib/financeExport';
 
   const sections = ['Visão geral', '✨ Assistente IA', 'Análises', 'Movimentações', 'Contas', 'Cartões', 'Patrimônio', 'Planejamento'] as const;
@@ -124,11 +125,32 @@
   let selectedKeys = new Set<string>();
   let bulkCategory = '', bulkScope: '' | EntryScope = '', bulkKind: '' | 'fixo' | 'variável' = '', bulkTag = '';
 
-  // Smart AI quick entry & Receipt OCR
+  // Smart AI quick entry, Voice Input & Receipt OCR
   let smartText = '', smartBusy = false, smartError = '';
   let smartPreview: SmartEntrySuggestion | null = null;
   let ocrInput: HTMLInputElement;
   let ocrBusy = false;
+  let smartVoiceSupported = false;
+  let smartListening = false;
+  let smartVoiceSession: VoiceSession | null = null;
+
+  // "Can I buy this?" Simulator dialog state
+  let buyDialog: HTMLDialogElement;
+  let buyAmount: number | undefined = 500;
+  let buyInstallments = 1;
+  let buyMethod: 'credit' | 'debit' = 'credit';
+  let buyCategory = '';
+
+  // Salary Day Ritual dialog state
+  let ritualDialog: HTMLDialogElement;
+  let ritualSalary: number | undefined = 0;
+  let ritualSourceAcc = '';
+  let ritualReserveAcc = '';
+  let ritualRecordIncome = false;
+  let ritualDoReserve = true;
+  let ritualDoAmortize = true;
+  let ritualBusy = false;
+  let ritualError = '';
 
   // Dialog & form state
   let cardsPanel: Cards;
@@ -438,6 +460,7 @@
   }
 
   onMount(() => {
+    smartVoiceSupported = isVoiceSupported();
     void load();
     void loadQuotesQuietly();
     void loadFxQuietly();
@@ -452,6 +475,176 @@
     document.addEventListener('visibilitychange', onVisibility);
     return () => document.removeEventListener('visibilitychange', onVisibility);
   });
+
+  onDestroy(() => {
+    smartVoiceSession?.stop();
+  });
+
+  function toggleSmartVoice() {
+    if (smartListening) {
+      smartVoiceSession?.stop();
+      smartListening = false;
+      return;
+    }
+    smartError = '';
+    smartListening = true;
+    smartVoiceSession = startVoiceRecognition({
+      onTranscript(text, isFinal) {
+        smartText = text;
+        if (isFinal && text.trim().length >= 2) {
+          void interpretSmart();
+        }
+      },
+      onError(msg) {
+        smartError = msg;
+      },
+      onEnd() {
+        smartListening = false;
+        smartVoiceSession = null;
+      },
+    });
+  }
+
+  // Daily / weekly safe-to-spend budget recalculated live
+  $: spentVariableToday = [
+    ...entries.filter((e) => !e.invoice && e.kind === 'variável' && e.day === today),
+    ...purchases.filter((p) => p.kind === 'variável' && p.day === today),
+  ].reduce((s, t) => s + Math.max(0, t.amount - (t.reimbursable || 0)), 0);
+
+  $: dailyBudget = computeDailyBudget({
+    projectedFreeMonth: position.projectedFreeBalance,
+    spentVariableToday,
+    todayIso: today,
+  });
+
+  // Live "Can I buy this?" calculation
+  $: activeDebtsOnly = debts.filter((d) => d.balance > 0);
+  $: priorityLoanForSim = [...activeDebtsOnly].sort(
+    (a, b) => b.interest_rate_monthly - a.interest_rate_monthly || a.balance - b.balance,
+  )[0] || null;
+  $: buyBudgetMatch = buyCategory
+    ? (() => {
+        const b = budgets.find((item) => item.month === period && item.category.toLowerCase() === buyCategory.toLowerCase());
+        if (!b) return null;
+        const spent = categories.find((c) => c.category.toLowerCase() === b.category.toLowerCase())?.amount ?? 0;
+        return { category: b.category, limit: b.amount, spent };
+      })()
+    : null;
+  $: monthlySurplusEstimate = Math.max(0, totals.entrada - expenses);
+  $: buyImpact = simulatePurchaseImpact({
+    amountCents: Math.round((buyAmount || 0) * 100),
+    installments: buyInstallments,
+    paymentMethod: buyMethod,
+    category: buyCategory || undefined,
+    projectedFreeMonth: position.projectedFreeBalance,
+    monthlySurplusForDebt: Math.max(monthlySurplusEstimate, Math.round(position.projectedFreeBalance * 0.4)),
+    categoryBudget: buyBudgetMatch,
+    activeDebts: activeDebtsOnly,
+  });
+
+  function openBuySimulator() {
+    buyAmount = 500;
+    buyInstallments = 1;
+    buyMethod = cards.length ? 'credit' : 'debit';
+    buyCategory = '';
+    buyDialog?.showModal();
+  }
+
+  // Salary Day Ritual calculations & 1-click executor
+  $: checkingAccounts = active.filter((a) => !['savings', 'investment'].includes(a.type || 'checking'));
+  $: reserveAccounts = active.filter((a) => ['savings', 'investment'].includes(a.type || 'checking'));
+  $: ritualSalaryCents = Math.round((ritualSalary || 0) * 100);
+  $: ritualFixedBills = (() => {
+    const planned = plans
+      .flatMap((p) => p.rows)
+      .filter((r) => r.kind === 'fixo' && r.day.startsWith(period) && !(r.tags || []).includes('emprestimo'))
+      .reduce((s, r) => s + r.amount, 0);
+    return Math.max(planned, totals.fixo);
+  })();
+  $: ritualDebtMin = activeDebtsOnly.reduce((s, d) => s + d.min_payment, 0);
+  $: ritualSinking = sinkingFunds.reduce((s, sf) => {
+    const rem = Math.max(0, sf.target_amount - sf.saved_amount);
+    const [dy, dm] = sf.due_date.split('-').map(Number);
+    const [ty, tm] = today.split('-').map(Number);
+    const mLeft = Math.max(1, (dy - ty) * 12 + (dm - tm));
+    return s + Math.ceil(rem / mLeft);
+  }, 0);
+  $: ritualLifestyle = Math.round(ritualSalaryCents * 0.22);
+  $: ritualFreeAfter = Math.max(0, ritualSalaryCents - ritualFixedBills - ritualDebtMin - ritualSinking - ritualLifestyle);
+  $: ritualExtraDebt = activeDebtsOnly.length ? Math.round(ritualFreeAfter * 0.70) : 0;
+  $: ritualReserve = activeDebtsOnly.length ? ritualFreeAfter - ritualExtraDebt : Math.round(ritualFreeAfter * 0.60);
+  $: ritualFreeFinal = Math.max(0, ritualSalaryCents - ritualFixedBills - ritualDebtMin - ritualSinking - ritualExtraDebt - ritualReserve);
+
+  function openSalaryRitual() {
+    const plannedInc = plans
+      .flatMap((p) => p.rows)
+      .filter((r) => r.kind === 'entrada' && r.day.startsWith(period))
+      .reduce((s, r) => s + r.amount, 0);
+    const baseSal = Math.max(plannedInc, totals.entrada);
+    ritualSalary = baseSal > 0 ? baseSal / 100 : 5000;
+    ritualSourceAcc = checkingAccounts[0]?.id || active[0]?.id || '';
+    ritualReserveAcc = reserveAccounts[0]?.id || '';
+    ritualRecordIncome = totals.entrada === 0;
+    ritualDoReserve = Boolean(ritualReserveAcc);
+    ritualDoAmortize = Boolean(priorityLoanForSim);
+    ritualError = '';
+    ritualDialog?.showModal();
+  }
+
+  async function runSalaryRitual() {
+    if (ritualBusy || ritualSalaryCents <= 0) return;
+    if (!ritualSourceAcc) {
+      ritualError = 'Selecione a conta corrente onde o salário cai.';
+      return;
+    }
+    ritualBusy = true;
+    ritualError = '';
+    const doneSteps: string[] = [];
+    try {
+      if (ritualRecordIncome) {
+        await addEntry({
+          account: ritualSourceAcc,
+          description: 'Salário mensal (Ritual do Dia do Salário)',
+          category: 'Salário',
+          kind: 'entrada',
+          amount: ritualSalaryCents,
+          day: today,
+        });
+        doneSteps.push(`Entrada de ${money(ritualSalaryCents)}`);
+      }
+      if (ritualDoReserve && ritualReserve > 0 && ritualReserveAcc && ritualReserveAcc !== ritualSourceAcc) {
+        await addEntry({
+          account: ritualSourceAcc,
+          destination: ritualReserveAcc,
+          description: 'Reserva automática · Ritual do Salário',
+          category: 'Transferência',
+          kind: 'transferência',
+          amount: ritualReserve,
+          day: today,
+        });
+        doneSteps.push(`Reserva de ${money(ritualReserve)}`);
+      }
+      if (ritualDoAmortize && ritualExtraDebt > 0 && priorityLoanForSim) {
+        await financeAction(`debts/${priorityLoanForSim.id}/pay`, {
+          amount: ritualExtraDebt,
+          day: today,
+          payment_kind: 'extra',
+          account: ritualSourceAcc,
+          record_entry: true,
+        });
+        doneSteps.push(`Amortização extra de ${money(ritualExtraDebt)} em ${priorityLoanForSim.name}`);
+      }
+      ritualDialog.close();
+      await load();
+      feedback = doneSteps.length
+        ? `💰 Ritual do Salário executado: ${doneSteps.join(' · ')}.`
+        : 'Envelopes conferidos! Nenhuma movimentação marcada para execução automática.';
+    } catch (e) {
+      ritualError = e instanceof Error ? e.message : 'Falha ao executar o Ritual do Salário.';
+    } finally {
+      ritualBusy = false;
+    }
+  }
 
   async function interpretSmart() {
     if (!smartText.trim() || smartBusy) return;
@@ -917,9 +1110,23 @@
               id="smart-entry"
               type="text"
               bind:value={smartText}
-              placeholder='Lançamento inteligente: ex. "ifood 68,50 crédito" ou "mercado 320 em 2x" ou "freela 1500 ontem"'
+              placeholder={smartListening ? '🎤 Ouvindo em português… fale ex. "gastei 62 reais no mercado no débito"' : 'Lançamento inteligente: ex. "ifood 68,50 crédito" ou "mercado 320 em 2x" ou "freela 1500 ontem"'}
               disabled={smartBusy}
             />
+            {#if smartVoiceSupported}
+              <button
+                type="button"
+                class="voice-btn"
+                class:is-listening={smartListening}
+                aria-pressed={smartListening}
+                aria-label={smartListening ? 'Parar gravação de voz' : 'Lançar por voz (microfone)'}
+                title={smartListening ? 'Parar gravação' : 'Falar lançamento pelo microfone (PT-BR)'}
+                disabled={smartBusy}
+                on:click={toggleSmartVoice}
+              >
+                {smartListening ? '⏹' : '🎤'}
+              </button>
+            {/if}
             <button type="submit" class="primary" disabled={smartBusy || smartText.trim().length < 2}>
               {smartBusy ? 'Interpretando…' : '✨ Interpretar'}
             </button>
@@ -1115,6 +1322,31 @@
             {#if position.pendingReimbursements > 0}
               <div><small>Reembolsos a receber</small><b data-flow="income">{money(position.pendingReimbursements, $hideValues)}</b></div>
             {/if}
+          </div>
+
+          <div class={`daily-strip status-${dailyBudget.status}`}>
+            <div class="daily-metrics">
+              <div>
+                <small>Hoje você pode gastar</small>
+                <strong data-flow={dailyBudget.remainingToday < 0 ? 'expense' : 'income'}>
+                  {money(dailyBudget.remainingToday, $hideValues)}
+                </strong>
+                <small>
+                  {dailyBudget.spentToday > 0
+                    ? `Já gastou ${money(dailyBudget.spentToday, $hideValues)} hoje (cota ${money(dailyBudget.dailyAllowance, $hideValues)}/dia)`
+                    : `Cota segura para os próximos ${dailyBudget.daysLeftInMonth} dia(s)`}
+                </small>
+              </div>
+              <div>
+                <small>Orçamento desta semana</small>
+                <b>{money(dailyBudget.weeklyRemaining, $hideValues)}</b>
+                <small>recalculado em tempo real</small>
+              </div>
+            </div>
+            <div class="daily-actions">
+              <button type="button" class="mini" on:click={openBuySimulator}>🛍 Posso comprar isso?</button>
+              <button type="button" class="mini primary" on:click={openSalaryRitual}>💰 Ritual do Salário</button>
+            </div>
           </div>
         </section>
 
@@ -1804,6 +2036,218 @@
   </form>
 </dialog>
 
+<!-- Simulador "Posso comprar isso?" -->
+<dialog bind:this={buyDialog} use:lightDismiss class="wide" aria-labelledby="buy-sim-title">
+  <form on:submit|preventDefault={() => buyDialog.close()}>
+    <div class="dialog-header">
+      <div>
+        <h2 id="buy-sim-title">🛍 Simulador “Posso comprar isso?”</h2>
+        <small>Veja antes de passar o cartão o impacto no seu mês, no limite da categoria e na quitação dos seus empréstimos.</small>
+      </div>
+      <button type="button" class="dialog-close" aria-label="Fechar" title="Fechar" on:click={() => buyDialog.close()}>&times;</button>
+    </div>
+
+    <fieldset>
+      <div class="three-col">
+        <label>
+          Valor da compra (R$)
+          <input type="text" inputmode="numeric" placeholder="R$ 0,00" use:currencyInput={{ value: buyAmount, change: (v) => (buyAmount = v), min: .01, max: 999999999.99 }} />
+        </label>
+        <label>
+          Forma de pagamento
+          <select bind:value={buyMethod}>
+            <option value="credit">Cartão de crédito (parcelado ou à vista)</option>
+            <option value="debit">Débito / Pix à vista</option>
+          </select>
+        </label>
+        <label>
+          {buyMethod === 'credit' ? 'Parcelas (1x a 48x)' : 'Parcelas'}
+          <input type="number" min="1" max="48" disabled={buyMethod === 'debit'} bind:value={buyInstallments} />
+        </label>
+      </div>
+
+      <label>
+        Categoria (opcional — verifica seu limite mensal)
+        <input list="finance-categories" maxlength="60" bind:value={buyCategory} placeholder="Ex. Eletrônicos, Lazer, Vestuário" />
+      </label>
+
+      {#if (buyAmount || 0) > 0}
+        <div class={`buy-verdict v-${buyImpact.verdict}`}>
+          <div>
+            <strong>
+              {buyImpact.verdict === 'go'
+                ? '✅ Cabe com folga no seu orçamento'
+                : buyImpact.verdict === 'caution'
+                  ? '⚠ Atenção antes de comprar'
+                  : '🛑 Não recomendado neste momento'}
+            </strong>
+            <small>{buyImpact.summary}</small>
+          </div>
+          <div class="buy-verdict-num">
+            <small>{buyMethod === 'credit' && buyInstallments > 1 ? `${buyInstallments}x de` : 'Impacto no mês'}</small>
+            <b>{money(buyImpact.firstMonthHit, $hideValues)}</b>
+          </div>
+        </div>
+
+        <div class="three-col sim-cards">
+          <div class="sim-metric">
+            <small>Saldo livre após compra</small>
+            <strong data-flow={buyImpact.projectedFreeAfter < 0 ? 'expense' : 'income'}>
+              {money(buyImpact.projectedFreeAfter, $hideValues)}
+            </strong>
+            <small>Antes: {money(position.projectedFreeBalance, $hideValues)}</small>
+          </div>
+          <div class="sim-metric">
+            <small>Custo nos empréstimos</small>
+            {#if buyImpact.debtImpact.hasDebts}
+              <strong data-flow={buyImpact.debtImpact.monthsDelayed > 0 ? 'expense' : 'neutral'}>
+                {buyImpact.debtImpact.monthsDelayed > 0
+                  ? `+${buyImpact.debtImpact.monthsDelayed} mês(es) de dívida`
+                  : 'Sem atraso relevante'}
+              </strong>
+              <small>
+                {buyImpact.debtImpact.extraInterestCents > 0
+                  ? `Custa ~${money(buyImpact.debtImpact.extraInterestCents, $hideValues)} em juros de oportunidade`
+                  : 'Se amortizasse esse valor hoje'}
+              </small>
+            {:else}
+              <strong data-flow="income">Livre de dívidas</strong>
+              <small>Sem impacto em empréstimos</small>
+            {/if}
+          </div>
+          <div class="sim-metric">
+            <small>Limite da categoria</small>
+            {#if buyImpact.budgetImpact}
+              <strong data-flow={buyImpact.budgetImpact.exceeded ? 'expense' : 'income'}>
+                {buyImpact.budgetImpact.pctAfter}% do teto
+              </strong>
+              <small>{money(buyImpact.budgetImpact.spentAfter, $hideValues)} / {money(buyImpact.budgetImpact.limit, $hideValues)}</small>
+            {:else}
+              <strong>Sem teto definido</strong>
+              <small>{buyCategory ? `Crie limite para ${buyCategory} em Planejamento` : 'Informe a categoria acima'}</small>
+            {/if}
+          </div>
+        </div>
+      {/if}
+
+      <div class="dialog-actions">
+        <button type="button" on:click={() => buyDialog.close()}>Fechar</button>
+        <button
+          type="button"
+          class="primary"
+          on:click={() => {
+            buyDialog.close();
+            openForm('entry');
+            kind = 'variável';
+            paymentMethod = buyMethod;
+            amount = buyAmount;
+            expenseInstallments = buyMethod === 'credit' ? buyInstallments : 1;
+            if (buyCategory) category = buyCategory;
+          }}
+        >
+          Registrar essa compra →
+        </button>
+      </div>
+    </fieldset>
+  </form>
+</dialog>
+
+<!-- Ritual do Dia do Salário (1 clique) -->
+<dialog bind:this={ritualDialog} use:lightDismiss={ritualBusy} class="wide" aria-labelledby="ritual-title" on:cancel={(e) => { if (ritualBusy) e.preventDefault(); }}>
+  <form on:submit|preventDefault={runSalaryRitual}>
+    <div class="dialog-header">
+      <div>
+        <h2 id="ritual-title">💰 Ritual do Dia do Salário</h2>
+        <small>Separe seu salário automaticamente em envelopes inteligentes assim que ele cair na conta.</small>
+      </div>
+      <button type="button" class="dialog-close" aria-label="Fechar" title="Fechar" disabled={ritualBusy} on:click={() => ritualDialog.close()}>&times;</button>
+    </div>
+
+    <fieldset disabled={ritualBusy}>
+      <div class="three-col">
+        <label>
+          Salário líquido recebido (R$)
+          <input required type="text" inputmode="numeric" placeholder="R$ 0,00" use:currencyInput={{ value: ritualSalary, change: (v) => (ritualSalary = v), min: .01, max: 999999999.99 }} />
+        </label>
+        <label>
+          Conta corrente principal
+          <select required bind:value={ritualSourceAcc}>
+            {#each active as a}<option value={a.id}>{a.name}</option>{/each}
+          </select>
+        </label>
+        <label>
+          Conta Reserva / Investimentos
+          <select bind:value={ritualReserveAcc}>
+            <option value="">Sem transferência automática</option>
+            {#each active.filter((a) => a.id !== ritualSourceAcc) as a}<option value={a.id}>{a.name}</option>{/each}
+          </select>
+        </label>
+      </div>
+
+      <div class="envelopes-grid">
+        <div class="env-card">
+          <small>🏠 Contas fixas</small>
+          <b>{money(ritualFixedBills, $hideValues)}</b>
+          <small>Fica na conta corrente</small>
+        </div>
+        <div class="env-card">
+          <small>🏦 Parcelas empréstimos</small>
+          <b>{money(ritualDebtMin, $hideValues)}</b>
+          <small>Parcelas mínimas do mês</small>
+        </div>
+        <div class="env-card accent">
+          <small>⚡ Amortização extra</small>
+          <b data-flow="income">{money(ritualExtraDebt, $hideValues)}</b>
+          <small>{priorityLoanForSim ? priorityLoanForSim.name : 'Sem dívidas ativas'}</small>
+        </div>
+        <div class="env-card">
+          <small>🛡 Reserva de emergência</small>
+          <b data-flow="income">{money(ritualReserve, $hideValues)}</b>
+          <small>Proteção + CDI</small>
+        </div>
+        <div class="env-card">
+          <small>📅 Sazonais (IPVA/IPTU)</small>
+          <b>{money(ritualSinking, $hideValues)}</b>
+          <small>Provisão mensal</small>
+        </div>
+        <div class="env-card">
+          <small>✨ Livre no mês</small>
+          <b>{money(ritualFreeFinal, $hideValues)}</b>
+          <small>≈ {money(Math.floor(ritualFreeFinal / 30), $hideValues)}/dia</small>
+        </div>
+      </div>
+
+      <div class="ritual-checks">
+        <label class="choice">
+          <input type="checkbox" bind:checked={ritualRecordIncome} />
+          Registrar entrada do salário ({money(ritualSalaryCents, $hideValues)}) hoje na conta principal
+        </label>
+        {#if ritualReserveAcc && ritualReserve > 0}
+          <label class="choice">
+            <input type="checkbox" bind:checked={ritualDoReserve} />
+            Transferir {money(ritualReserve, $hideValues)} agora para a conta de Reserva/Investimentos
+          </label>
+        {/if}
+        {#if priorityLoanForSim && ritualExtraDebt > 0}
+          <label class="choice">
+            <input type="checkbox" bind:checked={ritualDoAmortize} />
+            Amortizar {money(ritualExtraDebt, $hideValues)} extra em {priorityLoanForSim.name} ({priorityLoanForSim.interest_rate_monthly}% a.m.)
+          </label>
+        {/if}
+      </div>
+
+      {#if ritualError}<p role="alert" class="error-text">{ritualError}</p>{/if}
+
+      <div class="dialog-actions">
+        <button type="button" on:click={() => ritualDialog.close()}>Cancelar</button>
+        <button type="submit" class="primary" disabled={ritualBusy || ritualSalaryCents <= 0}>
+          {ritualBusy ? 'Executando ritual…' : '✓ Executar Ritual do Salário'}
+        </button>
+      </div>
+    </fieldset>
+  </form>
+</dialog>
+
 <style>
   .alert-count { display: inline-grid; place-items: center; min-width: 1.35rem; padding: .1rem .35rem; margin-left: .4rem; border-radius: 99px; font-size: .72rem; background: var(--finance-expense-soft); color: var(--finance-expense); }
   .alert-count.warn { background: var(--finance-warn-soft); color: var(--finance-warn); }
@@ -1858,6 +2302,31 @@
   .alert-dismiss { border: 0; background: transparent; color: var(--muted); padding: .2rem .45rem; font-size: 1.15rem; line-height: 1; border-radius: 99px; }
   .alert-dismiss:hover { background: var(--card); color: inherit; }
   .mini { padding: .35rem .65rem; font-size: .78rem; }
+  .voice-btn { min-width: 44px; font-size: 1.05rem; display: inline-grid; place-items: center; }
+  .voice-btn.is-listening { background: #ef4444; border-color: #ef4444; color: white; animation: voice-pulse 1.1s infinite; }
+  @keyframes voice-pulse { 0%, 100% { box-shadow: 0 0 0 0 rgba(239, 68, 68, .45); } 50% { box-shadow: 0 0 0 8px rgba(239, 68, 68, 0); } }
+  .daily-strip { margin-top: .85rem; padding: .85rem 1rem; border-radius: 12px; background: var(--soft, #f6f7fb); border: 1px solid var(--line, #dce1ec); border-left: 4px solid #10b981; display: flex; align-items: center; justify-content: space-between; gap: .85rem; flex-wrap: wrap; }
+  .daily-strip.status-tight { border-left-color: #f59e0b; }
+  .daily-strip.status-over { border-left-color: #ef4444; background: var(--finance-expense-soft, #fef2f2); }
+  .daily-metrics { display: flex; align-items: center; gap: 1.4rem; flex-wrap: wrap; }
+  .daily-metrics strong { display: block; font-size: 1.2rem; letter-spacing: -.03em; }
+  .daily-metrics b { display: block; font-size: 1.02rem; }
+  .daily-actions { display: flex; align-items: center; gap: .45rem; flex-wrap: wrap; }
+  .buy-verdict { display: flex; align-items: center; justify-content: space-between; gap: .75rem; flex-wrap: wrap; padding: .8rem .95rem; border-radius: 12px; border: 1px solid var(--line); }
+  .buy-verdict.v-go { background: var(--finance-income-soft); border-color: var(--finance-income); }
+  .buy-verdict.v-caution { background: var(--finance-warn-soft); border-color: #f59e0b; }
+  .buy-verdict.v-stop { background: var(--finance-expense-soft); border-color: var(--finance-expense); }
+  .buy-verdict-num { text-align: right; }
+  .buy-verdict-num b { font-size: 1.15rem; }
+  .sim-cards { margin-top: .15rem; }
+  .sim-metric { padding: .7rem .8rem; border-radius: 10px; background: var(--soft); border: 1px solid var(--line); }
+  .sim-metric strong { display: block; font-size: .98rem; margin: .15rem 0; }
+  .envelopes-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 160px), 1fr)); gap: .55rem; }
+  .env-card { padding: .65rem .75rem; border-radius: 10px; background: var(--soft); border: 1px solid var(--line); }
+  .env-card.accent { border-left: 3px solid #4940bb; }
+  .env-card b { display: block; font-size: 1rem; margin: .15rem 0; }
+  .ritual-checks { display: grid; gap: .4rem; padding: .7rem .85rem; background: var(--soft); border-radius: 10px; border: 1px solid var(--line); }
+  .ritual-checks .choice { display: flex; align-items: center; gap: .5rem; font-weight: 600; font-size: .82rem; cursor: pointer; }
 
   .budget-alerts { display: flex; gap: .6rem; flex-wrap: wrap; margin-bottom: 1rem; }
   .budget-pill { display: flex; align-items: center; gap: .75rem; background: var(--finance-warn-soft); color: var(--finance-warn); border-color: var(--finance-warn); font-size: .8rem; }

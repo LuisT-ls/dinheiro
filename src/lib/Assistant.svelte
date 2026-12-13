@@ -1,6 +1,8 @@
 <script lang="ts">
   import { browser } from '$app/environment';
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
+  import { simulateLoanAmortization } from './analytics';
+  import { isVoiceSupported, startVoiceRecognition, type VoiceSession } from './voiceInput';
   import {
     applyAssistantActions,
     clearAssistantMessages,
@@ -54,6 +56,53 @@
   let autoApply = browser ? localStorage.getItem(AUTO_APPLY_KEY) === '1' : false;
   let input = '', sending = false, applyingId = '', loadingChat = true;
   let messages: ChatMessage[] = [];
+
+  // Voice input (PT-BR Web Speech API)
+  let voiceSupported = false;
+  let listening = false;
+  let voiceSession: VoiceSession | null = null;
+
+  // Interactive what-if amortization slider for priority loan
+  let whatIfExtra = 0;
+  let whatIfLump = 0;
+  let whatIfInitialized = false;
+
+  $: if (plan?.loan_plan.priority_loan && !whatIfInitialized) {
+    whatIfExtra = Math.round((plan.loan_plan.recommended_extra_monthly || 0) / 100);
+    whatIfInitialized = true;
+  }
+
+  $: priorityWhatIf = plan?.loan_plan.priority_loan
+    ? simulateLoanAmortization(
+        plan.loan_plan.priority_loan,
+        Math.round(whatIfExtra * 100),
+        Math.round(whatIfLump * 100),
+        plan.today,
+      )
+    : null;
+
+  function toggleVoice() {
+    if (listening) {
+      voiceSession?.stop();
+      listening = false;
+      return;
+    }
+    error = '';
+    listening = true;
+    const prefix = input.trim() ? input.trim() + ' ' : '';
+    voiceSession = startVoiceRecognition({
+      onTranscript(text) {
+        input = prefix + text;
+      },
+      onError(msg) {
+        error = msg;
+      },
+      onEnd() {
+        listening = false;
+        voiceSession = null;
+      },
+    });
+  }
 
   function toggleAutoApply() {
     autoApply = !autoApply;
@@ -145,8 +194,13 @@
   }
 
   onMount(() => {
+    voiceSupported = isVoiceSupported();
     void refreshPlan();
     void loadCloudMessages();
+  });
+
+  onDestroy(() => {
+    voiceSession?.stop();
   });
 
   async function saveProfile() {
@@ -447,7 +501,7 @@
             rows="2"
             bind:value={input}
             disabled={sending}
-            placeholder="Ex.: 'Já paguei a luz', 'Amortizei R$ 500 no Nubank', 'Lembre que em julho recebo férias'… (Ctrl+Enter)"
+            placeholder={listening ? '🎤 Ouvindo em português… fale seu lançamento ou pergunta!' : "Ex.: 'Já paguei a luz', 'Amortizei R$ 500 no Nubank', 'Lembre que em julho recebo férias'… (Ctrl+Enter)"}
             on:keydown={(e) => {
               if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && !e.isComposing) {
                 e.preventDefault();
@@ -455,6 +509,20 @@
               }
             }}
           ></textarea>
+          {#if voiceSupported}
+            <button
+              type="button"
+              class="voice-btn"
+              class:is-listening={listening}
+              aria-pressed={listening}
+              aria-label={listening ? 'Parar gravação de voz' : 'Falar pelo microfone'}
+              title={listening ? 'Parar gravação' : 'Falar pelo microfone (PT-BR)'}
+              disabled={sending}
+              on:click={toggleVoice}
+            >
+              {listening ? '⏹' : '🎤'}
+            </button>
+          {/if}
           <button type="submit" class="primary" disabled={sending || input.trim().length < 2}>
             {sending ? 'Pensando…' : '✨ Enviar'}
           </button>
@@ -588,6 +656,27 @@
               <div><small>Tempo economizado</small><b data-flow="income">{plan.loan_plan.months_saved} mês(es)</b></div>
               <div><small>Juros economizados</small><b data-flow="income">{money(plan.loan_plan.interest_saved, $hideValues)}</b></div>
             </div>
+
+            {#if priorityWhatIf}
+              <div class="whatif-box">
+                <small class="whatif-title">🎛 Simulador rápido: “E se eu amortizar mais em {pl.name}?”</small>
+                <div class="whatif-sliders">
+                  <label>
+                    <span>Extra mensal: <b>R$ {whatIfExtra.toLocaleString('pt-BR')}/mês</b></span>
+                    <input type="range" min="0" max="4000" step="50" bind:value={whatIfExtra} />
+                  </label>
+                  <label>
+                    <span>Aporte pontual hoje: <b>R$ {whatIfLump.toLocaleString('pt-BR')}</b></span>
+                    <input type="range" min="0" max="15000" step="100" bind:value={whatIfLump} />
+                  </label>
+                </div>
+                <small>
+                  Quita em <b>{priorityWhatIf.reduceTerm.months} meses ({priorityWhatIf.reduceTerm.payoffLabel})</b>
+                  · Corta <b data-flow="income">{priorityWhatIf.reduceTerm.monthsSaved} mês(es)</b>
+                  · Economiza <b data-flow="income">{money(priorityWhatIf.reduceTerm.interestSaved, $hideValues)}</b> em juros!
+                </small>
+              </div>
+            {/if}
           {/if}
 
           <p class="verdict">{plan.loan_plan.verdict}</p>
@@ -712,6 +801,13 @@
 
   .chat-composer { display: flex; gap: .55rem; align-items: stretch; }
   .chat-composer textarea { flex: 1; resize: vertical; min-height: 56px; }
+  .voice-btn { min-width: 48px; font-size: 1.1rem; display: inline-grid; place-items: center; }
+  .voice-btn.is-listening { background: #ef4444; border-color: #ef4444; color: white; animation: voice-pulse 1.1s infinite; }
+  @keyframes voice-pulse { 0%, 100% { box-shadow: 0 0 0 0 rgba(239, 68, 68, .45); } 50% { box-shadow: 0 0 0 8px rgba(239, 68, 68, 0); } }
+  .whatif-box { margin-top: .75rem; padding: .75rem .85rem; background: var(--soft); border: 1px dashed var(--line); border-radius: 12px; display: grid; gap: .55rem; }
+  .whatif-title { font-weight: 750; color: inherit; }
+  .whatif-sliders { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr)); gap: .6rem; }
+  .whatif-sliders input[type="range"] { padding: 0; border: 0; background: transparent; accent-color: #4940bb; }
 
   /* Memory card */
   .memory-panel { display: grid; gap: .7rem; }
